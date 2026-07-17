@@ -88,6 +88,38 @@ The default reset device token is derived from the MDB token by removing a leadi
 Pass `--reset-device` explicitly if that derived token is not correct for a
 future device.
 
+## Live progress output
+
+By default `flash_pkob4` prints a compact `[flash]`-tagged progress log with a
+**5-second heartbeat** while programming is in flight, so the long silent stretch
+before mdb connects reads as "still working" rather than "hung" (an automated
+caller will not kill a healthy flash early). It also passes the human-facing MPLAB X
+report block through verbatim — the `*****` banner, `Connecting`, versions, `Target
+device … found.`, the `program "…"` echo, `Erasing…`, the memory-range lines and
+`Programming/Verify complete` / `Program succeeded.` — so it reads like the familiar
+MPLAB X output:
+
+```
+[flash] attempt 1: programming hex=firmware.production.hex device=dsPIC33AK512MPS512 timeout=120s  serial=020085...057
+[flash] 10s/~120s  still working
+    *****************************************************
+    Connecting to MPLAB PKoB4
+    Target device dsPIC33AK512MPS512 found.
+    program "…\firmware.production.hex"
+    Programming target...
+[flash] 35s/~120s  still working
+    Erasing...
+    Programming/Verify complete
+    Program succeeded.
+[flash] done: flash succeeded in 40s  serial=020085204RYN000057  hex=…  exit=0
+```
+
+Only the `java.util.logging` / SLF4J framework chatter is filtered out, the trailing
+`quit` script echo is dropped, and runs of blank lines collapse to one. A failed
+program still surfaces its `… Program failed.` line. Pass `--verbose` for the full
+raw dump (everything, plus the wrapper's own diagnostics). Exit codes and `--list`
+output are unchanged.
+
 ## Success Criteria
 
 `flash_pkob4` treats programming as successful when MDB output includes target
@@ -116,7 +148,11 @@ Output:
 bin\Release\net8.0\win-x64\publish\flash_pkob4.exe
 ```
 
-The output is a self-contained single-file Windows x64 executable.
+The output is a self-contained single-file Windows x64 executable. The project
+enables `EnableCompressionInSingleFile`, so it is about 35 MB (vs ~68 MB
+uncompressed); only first-launch extraction is marginally slower. Trimming /
+Native AOT are intentionally **not** used because `System.Management` (WMI) breaks
+under trimming.
 
 ## Notes
 

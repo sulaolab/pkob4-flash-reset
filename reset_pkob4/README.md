@@ -62,6 +62,35 @@ reset_pkob4 --list --probe
 Find a board's PKOB4 serial with MPLAB X, or with mdb (`hwtool pkob4` lists tools),
 or from a flash log line like `INFO: 020085204RYN000318 successfully reserved`.
 
+## Live progress output
+
+By default `reset_pkob4` prints a compact `[reset]`-tagged progress log with a
+**5-second heartbeat** while a reset is in flight, so a long cold start reads as
+"still working" rather than "hung" — an automated caller (CI or an AI agent) will
+not kill a healthy cold start early and orphan the boost server:
+
+```
+[reset] attempt 1: boost=cold (port free); expected ~60s, timeout=60s  serial=020085...057
+[reset] 5s/~60s  still working
+[reset] 10s/~60s  still working
+    *****************************************************
+    Connecting to MPLAB PKoB4
+    Currently loaded versions:
+    ...
+    Target device dsPIC33AK512MPS512 found.
+    Operation Succeeded
+[reset] done: reset succeeded in 39s  serial=020085204RYN000057  exit=0
+```
+
+The IPECMDBoost report block (the `*****` banner, `Connecting`, versions, `Target
+device … found.`, `Operation Succeeded`) is passed through verbatim so it reads
+like the familiar MPLAB X output; only the `java.util.logging` / SLF4J framework
+chatter is filtered out and runs of blank lines collapse to one. This is
+deliberately **not** a `\r`-redrawn progress bar (a bar is mangled or flooded when
+captured/redirected, which is how an automated caller reads it). Pass `--verbose`
+to stream the full raw output instead. Exit codes and `--list` output are
+unchanged.
+
 ## What it runs
 
 It reproduces the verified command from `pkob4_reset_auto.ps1`, adding `/TS` for
@@ -169,6 +198,12 @@ Output (self-contained single file, no .NET install needed on the target PC):
 ```
 bin\Release\net8.0\win-x64\publish\reset_pkob4.exe
 ```
+
+The project enables `EnableCompressionInSingleFile`, so the self-contained exe is
+about 35 MB (vs ~68 MB uncompressed); only first-launch extraction is marginally
+slower. Trimming / Native AOT are intentionally **not** used: `System.Management`
+(WMI) breaks under trimming — `--list` throws and, worse, the stale-java cleanup
+path fails silently — so compression is the only safe size reduction.
 
 ## Notes / limitations
 

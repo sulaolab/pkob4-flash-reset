@@ -178,6 +178,59 @@ serial from the MPLAB X tool list, flashing logs, or
 `Get-PnpDevice -PresentOnly | ? { $_.InstanceId -match 'RYN' }`.) A PKOB4 serial
 is not a secret — it is printed on the debugger.
 
+### Live progress (heartbeat) output
+
+`flash_pkob4` and `reset_pkob4` emit short, newline-terminated progress lines
+prefixed with a stable tag (`[flash]` / `[reset]`), including a **heartbeat every
+5 seconds** while a long operation is in flight:
+
+```
+[reset] attempt 1: boost=cold (port free); expected ~60s, timeout=60s  serial=020085...057
+[reset] 5s/~60s  still working
+[reset] 10s/~60s  still working
+[reset] done: reset succeeded in 30s  serial=020085204RYN000057  exit=0
+```
+
+This is deliberately **not** a `\r`-redrawn progress bar: a bar is optimised for a
+live TTY and gets mangled or flooded when captured/redirected, which is exactly how
+an automated caller reads the output. The heartbeat is proof-of-life — a caller
+(AI agent or CI) can tell "still working" from "hung" and will not kill a healthy
+cold start early (early kills are what wedge the boost Java server). The lines are
+flushed immediately, stay low-volume, and the final `done:` line carries the exit
+code and elapsed time. Exit codes and `--list` output are unchanged. `--verbose`
+still streams the raw underlying `mdb`/boost output (heartbeats are suppressed then,
+since raw lines are already flowing).
+
+In the default mode, `flash_pkob4` also **passes through the human-facing MPLAB X
+report block verbatim** — the `*****` separator, `Connecting to MPLAB PKoB4`, the
+loaded-versions list, `Target device … found.`, the Device Id / UDID lines, the
+`program "…"` echo, `Programming target…`, `Erasing…`, the memory-range lines, and
+`Programming/Verify complete` / `Program succeeded.` — interleaved with the
+heartbeat, so an MPLAB X user sees exactly the blocks they recognize. The
+surrounding `java.util.logging` / SLF4J framework chatter is filtered out, the
+trailing `quit` script echo is dropped, and runs of blank lines collapse to one.
+Use `--verbose` for the full raw dump (everything, plus the wrapper's own
+diagnostics). A failed program still surfaces its `… Program failed.` line.
+
+```
+[flash] attempt 1: programming hex=perseus_512.X.production.hex device=dsPIC33AK512MPS512 timeout=120s  serial=020085...057
+[flash] 10s/~120s  still working
+    *****************************************************
+    Connecting to MPLAB PKoB4
+    Currently loaded versions:
+    ...
+    Target device dsPIC33AK512MPS512 found.
+    Device Id = 0xa77c
+    UDID1 = 0x00d76a9d
+    program "….production.hex"
+    Programming target...
+[flash] 35s/~120s  still working
+    Erasing...
+    Programming/Verify complete
+    Program succeeded.
+[flash] done: flash succeeded in 40s  serial=020085204RYN000057  hex=…  exit=0
+```
+
 ### Notes
 
 - A reset re-enumerates the PKOB4 USB, so a serial/CDC console (e.g. Tera Term)

@@ -20,6 +20,56 @@ internal static class Program
 {
     private const string DefaultDevice = "dsPIC33AK512MPS512";
     private const string ToolType = "pkob4";
+    private const int HeartbeatSec = 5;   // proof-of-life cadence during the long program wait
+
+    // Short, newline-terminated progress line prefixed with a stable tag. AI/machine
+    // friendly counterpart to a TTY progress bar: no '\r' redraw (which mangles or
+    // floods a captured log), low-volume, flushed immediately so a heartbeat is
+    // proof-of-life the instant it is written -- a caller watching the captured output
+    // can tell "still working" from "hung" and never kill a healthy flash early.
+    private static void Progress(string msg)
+    {
+        Console.WriteLine("[flash] " + msg);
+        Console.Out.Flush();
+    }
+
+    // Shorten a PKOB4 serial for a compact summary line (full serial is still printed
+    // on the final 'done' line for the record).
+    private static string TrimSerial(string s)
+        => string.IsNullOrEmpty(s) || s.Length <= 12 ? s : s.Substring(0, 6) + "..." + s.Substring(s.Length - 3);
+
+    // A java.util.logging record header line, e.g. "7 17, 2026 4:47:24 <PM> org.jline...".
+    // (The locale AM/PM marker often arrives mojibake'd, so we match only the leading
+    // "<mon> <day>, <year>" date, which is stable.)
+    private static readonly System.Text.RegularExpressions.Regex JavaLogHeader =
+        new(@"^\d{1,2}\s+\d{1,2},\s+\d{4}\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    // True for the mdb/MPLAB *framework* logging chatter (java.util.logging records and
+    // SLF4J notices) that surrounds the human-facing MPLAB report. We drop these in the
+    // default mode so what remains is exactly the block an MPLAB X user recognizes
+    // (the "*****" banner, Connecting / versions / Target device / UDID / Erasing /
+    // Program succeeded). --verbose keeps everything.
+    private static bool IsMdbNoise(string line)
+    {
+        string t = line.TrimStart();
+        if (t.Length == 0)
+        {
+            return false;   // blank lines are handled by the collapse logic, not here
+        }
+        if (JavaLogHeader.IsMatch(t))
+        {
+            return true;
+        }
+        foreach (string p in new[] { "INFO:", "WARNING:", "SEVERE:", "FINE:", "FINER:", "FINEST:", "CONFIG:", "SLF4J:" })
+        {
+            if (t.StartsWith(p, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
 
     private static int Main(string[] args)
     {
@@ -158,8 +208,9 @@ internal static class Program
         {
             try
             {
+                Progress($"attempt {attempt}: programming hex={Path.GetFileName(hexPath)} device={device} timeout={timeoutSec}s  serial={TrimSerial(serial)}");
                 File.WriteAllLines(scriptPath, scriptLines, Encoding.ASCII);
-                var result = RunMdb(mdbBat, scriptPath, timeoutSec, verbose);
+                var result = RunMdb(mdbBat, scriptPath, timeoutSec, verbose, progress: true);
                 lastTimedOut = result.TimedOut;
 
                 if (verbose)
@@ -169,19 +220,14 @@ internal static class Program
 
                 if (result.Ok)
                 {
-                    Console.WriteLine(attempt > 1
-                        ? "PKOB4 flash succeeded on retry."
-                        : "PKOB4 flash succeeded.");
-                    Console.WriteLine("Serial: " + serial);
-                    Console.WriteLine("HEX: " + hexPath);
+                    Progress($"done: flash succeeded{(attempt > 1 ? " (on retry)" : "")} in {result.ElapsedSec:F0}s  serial={serial}  hex={Path.GetFileName(hexPath)}  exit=0");
                     if (resetAfterFlash)
                     {
-                        Console.WriteLine("Running reset after successful flash...");
+                        Progress("running reset after successful flash...");
                         int resetExit = RunResetAfterFlash(serial, resolvedResetDevice, verbose);
                         if (resetExit != 0)
                         {
-                            Console.WriteLine("Flash succeeded, but reset-after-flash failed.");
-                            Console.WriteLine("Reset exit code: " + resetExit);
+                            Progress($"flash ok, but reset-after-flash FAILED  reset_exit={resetExit}  exit=6");
                             return 6;
                         }
                     }
@@ -190,9 +236,7 @@ internal static class Program
 
                 if (attempt < attempts)
                 {
-                    Console.WriteLine(result.TimedOut
-                        ? "PKOB4 flash timed out. Retrying..."
-                        : "PKOB4 flash failed. Retrying...");
+                    Progress(result.TimedOut ? "timed out; retrying..." : "failed; retrying...");
                 }
             }
             finally
@@ -201,10 +245,7 @@ internal static class Program
             }
         }
 
-        Console.WriteLine("PKOB4 flash failed.");
-        Console.WriteLine("Serial: " + serial);
-        Console.WriteLine("HEX: " + hexPath);
-        Console.WriteLine("Reason: " + (lastTimedOut ? "timeout after retry" : "mdb reported failure"));
+        Progress($"done: flash FAILED  serial={serial}  hex={Path.GetFileName(hexPath)}  reason={(lastTimedOut ? "timeout-after-retry" : "mdb-reported-failure")}  exit={(lastTimedOut ? 4 : 3)}");
         return lastTimedOut ? 4 : 3;
     }
 
@@ -240,7 +281,7 @@ internal static class Program
         Console.WriteLine("                   reset_pkob4 boost token (default derived from --device)");
         Console.WriteLine("  --timeout <sec>   per-attempt timeout (default 120)");
         Console.WriteLine("  --retry   <n>     retries after the first attempt (default 0)");
-        Console.WriteLine("  --verbose         print detected paths, script, output and exit code");
+        Console.WriteLine("  --verbose         stream raw mdb output + paths/script/exit (default: compact [flash] log)");
         Console.WriteLine("  --dry-run         print what would run, do not program");
     }
 
@@ -505,9 +546,9 @@ internal static class Program
         return false;
     }
 
-    private readonly record struct MdbResult(bool Ok, int ExitCode, bool TimedOut, string Output);
+    private readonly record struct MdbResult(bool Ok, int ExitCode, bool TimedOut, string Output, double ElapsedSec);
 
-    private static MdbResult RunMdb(string mdbBat, string scriptPath, int timeoutSec, bool verbose)
+    private static MdbResult RunMdb(string mdbBat, string scriptPath, int timeoutSec, bool verbose, bool progress = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -525,37 +566,58 @@ internal static class Program
         var output = new StringBuilder();
         using var process = new Process { StartInfo = psi };
 
-        process.OutputDataReceived += (_, e) =>
+        // In the default (non-verbose) mode we forward mdb's human-facing report so an
+        // MPLAB X user sees the familiar connect / versions / erase / program / succeeded
+        // blocks (including the "*****" separator, which they rely on to spot each
+        // operation), interleaved with the heartbeat. IsMdbNoise() drops the surrounding
+        // java.util.logging / SLF4J framework chatter, we drop the trailing 'quit' script
+        // echo, and runs of blank lines collapse to a single separator. --verbose still
+        // dumps everything raw and adds the wrapper's own diagnostic lines.
+        bool lastEchoedBlank = true;   // start true so a leading blank line is suppressed
+        void HandleMdbLine(string? data)
         {
-            if (e.Data == null)
+            if (data == null)
             {
                 return;
             }
-            lock (output)
-            {
-                output.AppendLine(e.Data);
-            }
-            if (verbose)
-            {
-                Console.WriteLine("    " + e.Data);
-            }
-        };
 
-        process.ErrorDataReceived += (_, e) =>
-        {
-            if (e.Data == null)
-            {
-                return;
-            }
+            bool blank = string.IsNullOrWhiteSpace(data);
+            bool echo = false;
             lock (output)
             {
-                output.AppendLine(e.Data);
+                output.AppendLine(data);
+                if (!verbose && progress)
+                {
+                    if (blank)
+                    {
+                        echo = !lastEchoedBlank;
+                        if (echo) { lastEchoedBlank = true; }
+                    }
+                    else if (IsMdbNoise(data) || data.Trim().Equals("quit", StringComparison.OrdinalIgnoreCase))
+                    {
+                        echo = false;
+                    }
+                    else
+                    {
+                        echo = true;
+                        lastEchoedBlank = false;
+                    }
+                }
             }
+
             if (verbose)
             {
-                Console.WriteLine("    " + e.Data);
+                Console.WriteLine("    " + data);
             }
-        };
+            else if (echo)
+            {
+                Console.WriteLine(blank ? string.Empty : "    " + data.TrimEnd());
+                Console.Out.Flush();
+            }
+        }
+
+        process.OutputDataReceived += (_, e) => HandleMdbLine(e.Data);
+        process.ErrorDataReceived += (_, e) => HandleMdbLine(e.Data);
 
         process.Start();
         process.BeginOutputReadLine();
@@ -569,28 +631,45 @@ internal static class Program
             // Child receives stdin EOF.
         }
 
-        if (!process.WaitForExit(timeoutSec * 1000))
+        // Poll (instead of one long blocking WaitForExit) so we can emit a low-volume
+        // heartbeat during the long program wait and announce the "target found" phase
+        // as soon as mdb reports it. This is what turns a silent ~68s flash into a
+        // stream a caller can trust as "still working" rather than "hung".
+        var sw = Stopwatch.StartNew();
+        long nextHeartbeatMs = HeartbeatSec * 1000L;
+        while (!process.WaitForExit(100))
         {
-            try
+            long elapsedMs = sw.ElapsedMilliseconds;
+            if (progress && !verbose && elapsedMs >= nextHeartbeatMs)
             {
-                process.Kill(entireProcessTree: true);
+                Progress($"{elapsedMs / 1000}s/~{timeoutSec}s  still working");
+                nextHeartbeatMs += HeartbeatSec * 1000L;
             }
-            catch
+
+            if (elapsedMs >= timeoutSec * 1000L)
             {
-                // Already gone.
+                try
+                {
+                    process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Already gone.
+                }
+                try
+                {
+                    process.WaitForExit(3000);
+                }
+                catch
+                {
+                    // Best effort.
+                }
+                return new MdbResult(false, -1, true, output.ToString(), sw.Elapsed.TotalSeconds);
             }
-            try
-            {
-                process.WaitForExit(3000);
-            }
-            catch
-            {
-                // Best effort.
-            }
-            return new MdbResult(false, -1, true, output.ToString());
         }
 
         process.WaitForExit();
+        double elapsedSec = sw.Elapsed.TotalSeconds;
 
         string outText;
         lock (output)
@@ -608,7 +687,7 @@ internal static class Program
                    || outText.Contains("No tool", StringComparison.OrdinalIgnoreCase);
         bool ok = foundTarget && programSucceeded && !failed;
 
-        return new MdbResult(ok, process.ExitCode, false, outText);
+        return new MdbResult(ok, process.ExitCode, false, outText, elapsedSec);
     }
 
     private static string Quote(string value)

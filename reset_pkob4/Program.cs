@@ -32,6 +32,56 @@ internal static class Program
     const string JavaEncodingArgs = "-Dfile.encoding=UTF-8";
     const int DefaultWarmTimeoutSec = 5;
     const int DefaultColdTimeoutSec = 60;
+    const int HeartbeatSec = 5;          // proof-of-life cadence during a long cold wait
+
+    // Emit a single, short, newline-terminated progress line prefixed with a stable
+    // tag. This is the machine/AI-friendly counterpart to a TTY progress bar: it never
+    // uses '\r' redraw (which mangles or floods a captured/redirected log), stays
+    // low-volume, and is flushed immediately so a heartbeat is proof-of-life the moment
+    // it is written -- a caller watching the captured output can tell "still working"
+    // from "hung" and never kill a healthy cold start early.
+    static void Progress(string msg)
+    {
+        Console.WriteLine("[reset] " + msg);
+        Console.Out.Flush();
+    }
+
+    // Shorten a PKOB4 serial for a compact one-line summary (full serial is still
+    // printed on the final 'done' line for the record).
+    static string TrimSerial(string s)
+        => string.IsNullOrEmpty(s) || s.Length <= 12 ? s : s.Substring(0, 6) + "..." + s.Substring(s.Length - 3);
+
+    // A java.util.logging record header line, e.g. "7 17, 2026 4:47:24 <PM> org.jline...".
+    // (The locale AM/PM marker often arrives mojibake'd, so we match only the leading
+    // "<mon> <day>, <year>" date, which is stable.)
+    static readonly System.Text.RegularExpressions.Regex JavaLogHeader =
+        new(@"^\d{1,2}\s+\d{1,2},\s+\d{4}\b", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    // True for the IPECMDBoost *framework* logging chatter (java.util.logging records and
+    // SLF4J notices) that surrounds the human-facing MPLAB report. We drop these in the
+    // default mode so what remains is exactly the block an MPLAB X user recognizes
+    // (the "*****" banner, Connecting / versions / Target device / Operation Succeeded).
+    // --verbose keeps everything.
+    static bool IsBoostNoise(string line)
+    {
+        string t = line.TrimStart();
+        if (t.Length == 0)
+        {
+            return false;   // blank lines are handled by the collapse logic, not here
+        }
+        if (JavaLogHeader.IsMatch(t))
+        {
+            return true;
+        }
+        foreach (string p in new[] { "INFO:", "WARNING:", "SEVERE:", "FINE:", "FINER:", "FINEST:", "CONFIG:", "SLF4J:" })
+        {
+            if (t.StartsWith(p, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static int Main(string[] args)
     {
@@ -169,10 +219,9 @@ internal static class Program
             }
 
             int attemptTimeoutSec = fixedTimeoutSec ?? (warm ? warmTimeoutSec : coldTimeoutSec);
-            if (verbose)
-                Console.WriteLine($"Attempt {attempt}: boost={boostState}; timeout={attemptTimeoutSec}s");
+            Progress($"attempt {attempt}: boost={boostState}; expected ~{attemptTimeoutSec}s, timeout={attemptTimeoutSec}s  serial={TrimSerial(serial)}");
 
-            var result = RunBoost(javaExe, boostArgs, attemptTimeoutSec, verbose);
+            var result = RunBoost(javaExe, boostArgs, attemptTimeoutSec, verbose, progress: true);
             lastTimedOut = result.TimedOut;
             lastEarlyFailed = result.EarlyFailed;
 
@@ -185,18 +234,14 @@ internal static class Program
             // instead of retrying into a hang.
             if (LooksWedged(result.Output))
             {
-                Console.WriteLine("PKOB4 appears wedged: boost reported the USB tool was unloaded while still busy.");
-                Console.WriteLine("Serial: " + serial);
-                Console.WriteLine("Fix: unplug and reconnect the PKOB4 USB cable, then retry (retrying alone will not clear this).");
+                Progress($"done: PKOB4 wedged (USB tool unloaded while busy)  serial={serial}  exit=6");
+                Progress("fix: unplug and reconnect the PKOB4 USB cable, then retry (retrying alone will not clear this).");
                 return 6;
             }
 
             if (result.Ok)
             {
-                Console.WriteLine(attempt > 1
-                    ? "PKOB4 Boost reset succeeded after boost recovery."
-                    : "PKOB4 Boost reset succeeded.");
-                Console.WriteLine("Serial: " + serial);
+                Progress($"done: reset succeeded{(attempt > 1 ? " (after boost recovery)" : "")} in {result.ElapsedSec:F0}s  serial={serial}  exit=0");
                 return 0;
             }
 
@@ -206,21 +251,21 @@ internal static class Program
             if (shouldCleanup)
             {
                 var cleanup = new List<string>();
-                Console.WriteLine(result.TimedOut
-                    ? "PKOB4 Boost reset timed out. Recovering boost state..."
+                Progress(result.TimedOut
+                    ? "timed out; recovering boost state..."
                     : result.EarlyFailed
-                        ? "PKOB4 Boost reset reported an early failure. Recovering boost state..."
-                        : "PKOB4 Boost reset failed. Recovering boost state...");
+                        ? "early failure; recovering boost state..."
+                        : "failed; recovering boost state...");
                 RecoverBoostState(javaExe, boostJar, verbose, cleanup);
                 if (cleanup.Count > 0)
-                    Console.WriteLine("Cleanup: " + string.Join("; ", cleanup));
+                    Progress("cleanup: " + string.Join("; ", cleanup));
             }
 
             if (shouldRecoverAndRetry)
             {
                 recovered = true;
                 attempt++;
-                Console.WriteLine($"Retrying once with cold boost timeout ({fixedTimeoutSec ?? coldTimeoutSec}s)...");
+                Progress($"retrying once with cold boost timeout ({fixedTimeoutSec ?? coldTimeoutSec}s)...");
                 continue;
             }
 
@@ -228,10 +273,8 @@ internal static class Program
         }
 
         // ---- give up ----
-        Console.WriteLine("PKOB4 Boost reset failed.");
-        Console.WriteLine("Serial: " + serial);
-        Console.WriteLine("Reason: " + (lastTimedOut ? "timeout" : lastEarlyFailed ? "early boost failure" : "boost reported failure"));
-        Console.WriteLine("Fallback: press the physical reset button.");
+        Progress($"done: reset FAILED  serial={serial}  reason={(lastTimedOut ? "timeout" : lastEarlyFailed ? "early-boost-failure" : "boost-reported-failure")}  exit={(lastTimedOut ? 4 : 3)}");
+        Progress("fallback: press the physical reset button.");
         return lastTimedOut ? 4 : 3;
     }
 
@@ -287,7 +330,7 @@ internal static class Program
         Console.WriteLine($"  --cold-timeout <s> timeout when boost starts cold (default {DefaultColdTimeoutSec})");
         Console.WriteLine("  --timeout <sec>  legacy override: use one timeout for both warm and cold");
         Console.WriteLine("  --retry   <n>    recovery retries after a warm failure (default 1)");
-        Console.WriteLine("  --verbose        print detected paths, command and exit code");
+        Console.WriteLine("  --verbose        stream raw boost output + paths/command/exit (default: compact [reset] log)");
         Console.WriteLine("  --dry-run        print what would run, do nothing");
     }
 
@@ -839,9 +882,9 @@ internal static class Program
         return 0;
     }
 
-    readonly record struct BoostResult(bool Ok, int ExitCode, bool TimedOut, bool EarlyFailed, string Output);
+    readonly record struct BoostResult(bool Ok, int ExitCode, bool TimedOut, bool EarlyFailed, string Output, double ElapsedSec);
 
-    static BoostResult RunBoost(string javaExe, string boostArgs, int timeoutSec, bool verbose)
+    static BoostResult RunBoost(string javaExe, string boostArgs, int timeoutSec, bool verbose, bool progress = false)
     {
         var psi = new ProcessStartInfo
         {
@@ -858,8 +901,57 @@ internal static class Program
 
         var sb = new StringBuilder();
         using var p = new Process { StartInfo = psi };
-        p.OutputDataReceived += (_, e) => { if (e.Data != null) { lock (sb) sb.AppendLine(e.Data); if (verbose) Console.WriteLine("    " + e.Data); } };
-        p.ErrorDataReceived  += (_, e) => { if (e.Data != null) { lock (sb) sb.AppendLine(e.Data); } };
+
+        // Default mode: forward boost's human-facing MPLAB report (the "*****" banner,
+        // Connecting / versions / Target device found / Operation Succeeded), dropping
+        // the java.util.logging / SLF4J framework chatter and collapsing blank runs, so
+        // a reset reads like the MPLAB X output, interleaved with the heartbeat.
+        // --verbose still dumps everything raw.
+        bool lastEchoedBlank = true;   // start true so a leading blank line is suppressed
+        void HandleBoostLine(string? data)
+        {
+            if (data == null)
+            {
+                return;
+            }
+
+            bool blank = string.IsNullOrWhiteSpace(data);
+            bool echo = false;
+            lock (sb)
+            {
+                sb.AppendLine(data);
+                if (!verbose && progress)
+                {
+                    if (blank)
+                    {
+                        echo = !lastEchoedBlank;
+                        if (echo) { lastEchoedBlank = true; }
+                    }
+                    else if (IsBoostNoise(data))
+                    {
+                        echo = false;
+                    }
+                    else
+                    {
+                        echo = true;
+                        lastEchoedBlank = false;
+                    }
+                }
+            }
+
+            if (verbose)
+            {
+                Console.WriteLine("    " + data);
+            }
+            else if (echo)
+            {
+                Console.WriteLine(blank ? string.Empty : "    " + data.TrimEnd());
+                Console.Out.Flush();
+            }
+        }
+
+        p.OutputDataReceived += (_, e) => HandleBoostLine(e.Data);
+        p.ErrorDataReceived  += (_, e) => HandleBoostLine(e.Data);
 
         DisableStandardHandleInheritance();
         p.Start();
@@ -871,6 +963,7 @@ internal static class Program
         bool earlyFailed = false;
         bool successSeen = false;
         var sw = Stopwatch.StartNew();
+        long nextHeartbeatMs = HeartbeatSec * 1000L;
         while (!p.WaitForExit(100))
         {
             string partial;
@@ -889,7 +982,18 @@ internal static class Program
                 break;
             }
 
-            if (sw.ElapsedMilliseconds >= timeoutSec * 1000L)
+            long elapsedMs = sw.ElapsedMilliseconds;
+
+            // Heartbeat: a low-volume proof-of-life line so a long cold start reads as
+            // "still working", not "hung". Skipped in --verbose (raw boost output is
+            // already streaming there).
+            if (progress && !verbose && elapsedMs >= nextHeartbeatMs)
+            {
+                Progress($"{elapsedMs / 1000}s/~{timeoutSec}s  still working");
+                nextHeartbeatMs += HeartbeatSec * 1000L;
+            }
+
+            if (elapsedMs >= timeoutSec * 1000L)
             {
                 timedOut = true;
                 try { p.Kill(entireProcessTree: true); } catch { }
@@ -917,10 +1021,11 @@ internal static class Program
         string outText;
         lock (sb) outText = sb.ToString();
 
+        double elapsedSec = sw.Elapsed.TotalSeconds;
         if (timedOut)
-            return new BoostResult(false, -1, true, false, outText);
+            return new BoostResult(false, -1, true, false, outText, elapsedSec);
         if (earlyFailed || LooksEarlyFailure(outText, out _))
-            return new BoostResult(false, -1, false, true, outText);
+            return new BoostResult(false, -1, false, true, outText, elapsedSec);
 
         // Boost may leave a lingering JVM and exit non-zero even on success, so accept
         // either a clean exit code or the explicit success marker in the output.
@@ -934,7 +1039,7 @@ internal static class Program
         catch { }
 
         bool ok = successSeen || LooksSuccess(outText) || (hasExited && exitCode == 0);
-        return new BoostResult(ok, hasExited ? exitCode : 0, false, false, outText);
+        return new BoostResult(ok, hasExited ? exitCode : 0, false, false, outText, elapsedSec);
     }
 
     static bool LooksSuccess(string output)

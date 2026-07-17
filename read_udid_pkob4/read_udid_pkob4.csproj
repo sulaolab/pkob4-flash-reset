@@ -12,6 +12,10 @@
     <PublishSingleFile>true</PublishSingleFile>
     <SelfContained>true</SelfContained>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Compress the bundled runtime in the single file (~68 MB -> ~35 MB). Behaviour
+         is unchanged; only first-launch extraction is marginally slower. NOT trimming:
+         System.Management (WMI) breaks under trimming, so trimming/AOT are avoided. -->
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
   </PropertyGroup>
 
   <ItemGroup>
