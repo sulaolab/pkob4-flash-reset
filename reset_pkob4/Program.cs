@@ -27,7 +27,14 @@ using System.Text;
 
 internal static class Program
 {
-    const int BoostPort = 2012;          // matches pkob4_reset_auto.ps1
+    // IPECMDBoost server port. One boost server drives one PKOB4 at a time: two
+    // concurrent resets sharing a port collide, the loser's recovery kills the
+    // shared server, and the winner's PKOB4 wedges mid-operation (USB replug
+    // needed). So with --serial the default is a per-serial port; 2012 (the
+    // legacy shared port, matches pkob4_reset_auto.ps1) is used only when no
+    // serial is given, or when asked for explicitly with --boost-port 2012.
+    const int LegacyBoostPort = 2012;
+    static int BoostPort = LegacyBoostPort;
     const string ToolType = "PKOB4";
     const string JavaEncodingArgs = "-Dfile.encoding=UTF-8";
     const int DefaultWarmTimeoutSec = 5;
@@ -112,6 +119,7 @@ internal static class Program
         bool cleanJava = false;
         bool checkJava = false;
         bool shutdownBoost = false;
+        int? boostPortArg = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -136,6 +144,10 @@ internal static class Program
                 case "--cold-timeout":
                     if (!int.TryParse(NextArg(args, ref i), out coldTimeoutSec) || coldTimeoutSec <= 0) return Invalid("--cold-timeout must be a positive integer (seconds)");
                     break;
+                case "--boost-port":
+                    if (!int.TryParse(NextArg(args, ref i), out int bp) || bp < 1024 || bp > 65535) return Invalid("--boost-port must be 1024..65535");
+                    boostPortArg = bp;
+                    break;
                 case "--retry":   if (!int.TryParse(NextArg(args, ref i), out retry) || retry < 0) return Invalid("--retry must be >= 0"); break;
                 case "--verbose": verbose = true; break;
                 case "--dry-run": dryRun = true; break;
@@ -143,6 +155,9 @@ internal static class Program
                 default: return Invalid($"unknown argument: {a}");
             }
         }
+
+        BoostPort = boostPortArg
+            ?? (string.IsNullOrWhiteSpace(serial) ? LegacyBoostPort : SerialBoostPort(serial!));
 
         // Java maintenance modes (no target contact, no --serial needed). These are
         // opt-in escape hatches for when an IPECMDBoost server (port 2012) wedges
@@ -189,7 +204,7 @@ internal static class Program
             Console.WriteLine("Java:    " + javaExe);
             Console.WriteLine("Boost:   " + boostJar);
             Console.WriteLine($"Command: \"{javaExe}\" {boostArgs}");
-            Console.WriteLine($"Serial:  {serial}   Device: {device}   WarmTimeout: {fixedTimeoutSec ?? warmTimeoutSec}s   ColdTimeout: {fixedTimeoutSec ?? coldTimeoutSec}s   RecoveryRetry: {retry}");
+            Console.WriteLine($"Serial:  {serial}   Device: {device}   BoostPort: {BoostPort}   WarmTimeout: {fixedTimeoutSec ?? warmTimeoutSec}s   ColdTimeout: {fixedTimeoutSec ?? coldTimeoutSec}s   RecoveryRetry: {retry}");
         }
 
         if (dryRun)
@@ -329,6 +344,8 @@ internal static class Program
         Console.WriteLine($"  --warm-timeout <s> timeout when boost server is warm (default {DefaultWarmTimeoutSec})");
         Console.WriteLine($"  --cold-timeout <s> timeout when boost starts cold (default {DefaultColdTimeoutSec})");
         Console.WriteLine("  --timeout <sec>  legacy override: use one timeout for both warm and cold");
+        Console.WriteLine($"  --boost-port <p> IPECMDBoost port (default: per-serial {SerialPortBase}..{SerialPortBase + SerialPortSpan - 1} with");
+        Console.WriteLine($"                   --serial, else {LegacyBoostPort}); per-serial ports let two boards reset concurrently");
         Console.WriteLine("  --retry   <n>    recovery retries after a warm failure (default 1)");
         Console.WriteLine("  --verbose        stream raw boost output + paths/command/exit (default: compact [reset] log)");
         Console.WriteLine("  --dry-run        print what would run, do nothing");
@@ -397,8 +414,10 @@ internal static class Program
         Console.WriteLine($"Connected PKOB4: {serials.Count}  (probing with device token '{device}' -- this resets each board)");
         foreach (string s in serials)
         {
-            // Serialize: clear any boost server/state so only one uses the port.
-            KillStaleBoostJava(false, new List<string>());
+            // Each board on its own per-serial port; clear only that port's state,
+            // never another board's boost server.
+            BoostPort = SerialBoostPort(s);
+            KillBoostPortOwner(false, new List<string>());
             CleanBoostState(false, new List<string>());
 
             string args = $"-jar \"{boostJar}\" /P{device} /TP{ToolType} /TS{s} /OK /OL /OY{BoostPort}";
@@ -505,11 +524,25 @@ internal static class Program
         return 0;
     }
 
+    // Stable per-serial boost port, so each board gets its own boost server.
+    // Deterministic (not string.GetHashCode, which is randomized per process) so
+    // every run for the same serial finds the same warm server.
+    const int SerialPortBase = 2100;
+    const int SerialPortSpan = 800;
+    static int SerialBoostPort(string serial)
+    {
+        uint h = 2166136261;                       // FNV-1a
+        foreach (char c in serial.Trim().ToUpperInvariant()) { h ^= c; h *= 16777619; }
+        return SerialPortBase + (int)(h % SerialPortSpan);
+    }
+
+    // Recovery touches only OUR port's server. It must not sweep other MPLAB X
+    // java (KillStaleBoostJava): that is another board's boost server or mdb
+    // session, and killing it mid-operation wedges that board's PKOB4.
     static void RecoverBoostState(string javaExe, string boostJar, bool verbose, List<string> report)
     {
         RequestBoostShutdown(javaExe, boostJar, verbose, report);
-        KillBoostPortOwner(verbose, report);   // catches the WMI-invisible boost java holding port 2012
-        KillStaleBoostJava(verbose, report);
+        KillBoostPortOwner(verbose, report);   // catches the WMI-invisible boost java holding our port
         CleanBoostState(verbose, report);
     }
 
