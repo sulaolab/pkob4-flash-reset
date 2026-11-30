@@ -343,16 +343,75 @@ class ExitCodes(Base):
     def test_missing_hex_is_2(self):  # review P2-3 (old exit 2)
         self.assertEqual(self.run_cli(cli.flash_main, ["--serial", "S", "--hex", "/no/such.hex"])[0], 2)
 
-    def test_reset_device_mismatch_is_checked_and_fails(self):  # review P2-2
-        rc, out, _ = self.run_cli(cli.reset_main, ["--serial", "S", "--device", "33AK1024MPS614", "--retry", "0"],
-                                  FakePk())
-        self.assertEqual(rc, 3)
-        self.assertIn("device mismatch", out)
+    def test_flash_completes_when_stdout_is_a_closed_pipe(self):
+        """12-01: `flash_pkob4 ... | Select-Object -First 2` closed the pipe, print() raised OSError(22)
+        after the erase, and the run died before the write (chip left blank, restored from a backup)."""
+        class Dead:
+            def write(self, s):
+                raise OSError(22, "Invalid argument")
 
-    def test_reset_device_match_is_ok_and_releases(self):
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+        done = []
+
+        def prog(self_, h, full=True, log=print):
+            log("erase")  # the print that used to abort the flash between erase and write
+            done.append("written")
+        with mock.patch.object(ops.Target, "program", prog), mock.patch.object(ops, "open_tool", return_value=FakePk()), \
+                mock.patch.object(sys, "stdout", Dead()), mock.patch.object(sys, "stderr", Dead()):
+            rc = cli.main(["flash", "--serial", "S", "--hex", self.tmp_hex()])
+        self.assertEqual((rc, done), (0, ["written"]))
+
+    # --device policy (owner decision 2026-12-01): reset needs no device, flash/udid keep an opt-in guard.
+    def test_reset_ignores_device_and_is_a_plain_mclr_pulse(self):
+        for dev in ("33AK1024MPS614", "33AK512MPS512", "garbage"):
+            with self.subTest(device=dev):
+                pk = FakePk()
+                rc, out, _ = self.run_cli(cli.reset_main, ["--serial", "S", "--device", dev, "--retry", "0"], pk)
+                self.assertEqual(rc, 0)
+                self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR"])  # no ICSP entry, no Device ID read
+                self.assertIn("is not checked", out)
+
+    def test_reset_without_device_says_nothing_about_it(self):
         pk = FakePk()
-        self.assertEqual(self.run_cli(cli.reset_main, ["--serial", "S", "--device", "33AK512MPS512"], pk)[0], 0)
-        self.assertEqual(pk.calls[-1], "ReleaseMCLR")
+        rc, out, _ = self.run_cli(cli.reset_main, ["--serial", "S"], pk)
+        self.assertEqual((rc, pk.calls), (0, ["HoldMCLR", "ReleaseMCLR"]))
+        self.assertNotIn("--device", out)
+
+    def test_flash_auto_detects_when_device_is_omitted(self):
+        with mock.patch.object(ops.Target, "program") as prog:
+            rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex()], FakePk())
+        self.assertEqual((rc, prog.call_count), (0, 1))
+        self.assertIn("dsPIC33AK512MPS512", out)
+        self.assertIn("auto-detected from the Device ID", out)
+
+    def test_flash_device_guard_match_in_either_spelling(self):
+        for dev in ("dsPIC33AK512MPS512", "33AK512MPS512", "33ak512mps512"):
+            with self.subTest(device=dev), mock.patch.object(ops.Target, "program") as prog:
+                rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(), "--device", dev],
+                                          FakePk())
+                self.assertEqual((rc, prog.call_count), (0, 1))
+                self.assertIn(f"matches --device {dev}", out)
+
+    def test_flash_device_mismatch_refuses_before_the_chip_is_touched_and_lets_it_run(self):
+        pk = FakePk()
+        with mock.patch.object(ops.Target, "program") as prog, mock.patch.object(ops.Target, "backup") as bk:
+            rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(),
+                                                       "--device", "33AK1024MPS614", "--backup-before", "x.hex"], pk)
+        self.assertEqual(rc, 3)
+        self.assertEqual((prog.call_count, bk.call_count), (0, 0))
+        self.assertIn("device mismatch", out)
+        self.assertIn("omit --device to auto-detect", out)
+        self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])  # nothing was erased: the old image runs again
+
+    def test_udid_device_guard_mismatch_is_3_and_match_is_ok(self):
+        with mock.patch.object(ops.Target, "udid", return_value=(1, 2, 3, 4)):
+            rc, out, _ = self.run_cli(cli.udid_main, ["--serial", "S", "--device", "33AK1024MPS614", "--retry", "0"],
+                                      FakePk())
+            self.assertEqual(rc, 3)
+            rc, out, _ = self.run_cli(cli.udid_main, ["--serial", "S", "--device", "33AK512MPS512"], FakePk())
+            self.assertEqual(rc, 0)
+            self.assertIn("UDID128=", out)
 
     def test_flash_release_failure_is_6_and_not_retried(self):  # review P2-1
         pk = FakePk(fail={"ReleaseMCLR": usb.core.USBError("gone")})

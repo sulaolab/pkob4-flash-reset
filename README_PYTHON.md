@@ -20,7 +20,7 @@ directly over USB (GEN4 protocol, WinUSB via libusb). The old C# sources are in 
 .\reset_pkob4.cmd --list --probe --serial <SN>[,<SN>]   # identify by Device ID (RESETS those boards)
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
-`--device` is optional (the chip is identified from its Device ID) and, if given, is only checked.
+`--device` is optional everywhere: the chip is always identified from its Device ID (see "Device type" below).
 Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device --check-java --shutdown-boost --clean-java`.
 
 | exit | meaning |
@@ -36,8 +36,17 @@ Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after 
 ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
 This includes a lost `EnterTMOD_LV` reply: the target may already be in ICSP, so `ExitTMOD` + MCLR release are
 still attempted.
-`--device` is checked by `flash_pkob4`, `read_udid_pkob4` and `reset_pkob4`; for reset it costs an ICSP entry
-(which resets and releases the target anyway) instead of a plain MCLR pulse.
+## Device type (`--device`)
+The PKOB4 does not know which chip is on the DIM (it only knows the base board; its firmware reply, USB strings and
+`scripts.xml` carry no target name). The only firmware-independent source is the **Device ID read over ICSP**
+(~0.3 s, resets the target); the name is looked up in the installed DFPs. So `--device` is never needed:
+- `flash_pkob4`: omit it and the detected device is printed (`target dsPIC33AK512MPS512 (...; auto-detected from the Device ID)`).
+  Give it (`dsPIC33AK512MPS512` or `33AK512MPS512`, any case) as a **guard**: if the Device ID names another chip the flash is
+  refused (exit 3) before anything is erased, and the target is released so the old image keeps running. Use it to stop an image
+  built for one chip from going onto a swapped DIM.
+- `read_udid_pkob4`: the same optional guard.
+- `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
+  token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
 
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
