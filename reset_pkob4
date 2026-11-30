@@ -1,0 +1,3 @@
+#!/bin/sh
+# reset_pkob4 -- Java-free replacement of the old reset_pkob4.exe (calls the Python GEN4 tool)
+exec "${PKOB4_PYTHON:-python}" -u "$(dirname "$0")/pkob4_cli.py" reset "$@"
