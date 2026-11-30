@@ -30,12 +30,14 @@ Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device 
 | 2 | not found: PKOB4 serial, HEX file, MPLAB packs (scripts.xml / DFP), Python package |
 | 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, HEX outside the chip's memory map, erase/verify failure, script error, every probe failed |
 | 5 | unexpected exception |
-| 6 | the operation succeeded but the target could not be left running (ExitTMOD / MCLR release failed). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed. For `--probe`, one board that could not be released gives exit 6 even if the others read fine |
+| 6 | the target may have been left held in reset: ExitTMOD / MCLR release failed, either after the operation succeeded or while an error was being handled (the message then quotes that original error). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed. For `--probe`, one board that could not be released gives exit 6 even if the others read fine |
 
 Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after ICSP entry always leaves
 ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
-This includes a lost `EnterTMOD_LV` reply: the target may already be in ICSP, so `ExitTMOD` + MCLR release are
-still attempted.
+This includes a lost `EnterTMOD_LV` or `HoldMCLR` reply (the PKOB4 may have executed it although the answer never
+arrived, so the target may already be in ICSP / held in reset): `ExitTMOD` + MCLR release are still attempted. If that
+cleanup fails too, the exit is 6 (not retried) and the message quotes the original error.
+
 ## Device type (`--device`)
 The PKOB4 does not know which chip is on the DIM (it only knows the base board; its firmware reply, USB strings and
 `scripts.xml` carry no target name). The only firmware-independent source is the **Device ID read over ICSP**
@@ -51,8 +53,11 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
 - `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo
-  and makes sure its `.gitattributes` keeps the shims LF (creates it, or appends the missing rules to an
-  existing one); add `--check` to prove a vendored copy equals the source of truth, including those rules.
+  and makes sure its `.gitattributes` really makes the shims LF and the `.cmd` files CRLF (creates it, or appends
+  the rules that do not take effect to an existing one, and re-checks). "Takes effect" is judged by `git check-attr`
+  when the folder is inside a work tree (so a later `* text eol=crlf`, a parent `.gitattributes` or
+  `.git/info/attributes` are all accounted for), else by reading the file. Add `--check` to prove a vendored copy
+  equals the source of truth, including that.
 
 ## Behaviour
 - Every operation that touches the target **resets it** (ICSP entry holds MCLR).
@@ -62,6 +67,7 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
   (reset + vector + code sectors, or one configuration sector). A HEX with an address outside it (address 0,
   the OTP/unique-ID zones, a gap between sectors) is refused with exit 3 and nothing is erased or written.
+  A HEX with no data at all is refused the same way, before the board is even opened.
   The device list is cached per DFP version and cache-layout version (`devices_v<N>_...json`).
 - No power command is ever sent (Curiosity boards are self-powered; target Vdd must read >= 2.7 V).
 - Stale replies are drained on open and close (a left-over zero-length packet makes a later mdb/ipecmd fail).

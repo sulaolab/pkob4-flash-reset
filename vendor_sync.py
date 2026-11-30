@@ -3,13 +3,16 @@
   python vendor_sync.py DEST_DIR            copy (creates DEST_DIR; creates .gitattributes, or appends
                                             the LF/CRLF rules an existing one lacks)
   python vendor_sync.py DEST_DIR --check    compare only; exit 1 if any file differs or is missing, or
-                                            .gitattributes lacks a required LF/CRLF rule
+                                            .gitattributes does not make the shims LF / .cmd CRLF
+                                            (judged by `git check-attr` when DEST is in a work tree)
 
 The firmware repos vendor a copy of the tool (as they did with the old exes). Use --check to prove a
 vendored copy is identical to the source of truth (line endings are ignored). The README of the
 destination folder is repo-specific and is NOT touched.
 """
+import fnmatch
 import os
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,57 +25,124 @@ GA_COMMENT = "# POSIX shell shims must stay LF (bash cannot run a CRLF shebang s
 GA_RULES = [("flash_pkob4", ("text", "eol=lf")), ("reset_pkob4", ("text", "eol=lf")),
             ("read_udid_pkob4", ("text", "eol=lf")), ("*.cmd", ("text", "eol=crlf"))]
 GITATTRIBUTES = GA_COMMENT + "\n" + "".join(f"{p} {' '.join(a)}\n" for p, a in GA_RULES)
+# The files that must come out of git with these line endings (what the rules above are FOR).
+SHIM_EOL = {"flash_pkob4": "lf", "reset_pkob4": "lf", "read_udid_pkob4": "lf",
+            "flash_pkob4.cmd": "crlf", "reset_pkob4.cmd": "crlf", "read_udid_pkob4.cmd": "crlf"}
 
 
 def lf(b):
     return b.replace(b"\r\n", b"\n")
 
 
-def ga_missing(text):
-    """The GA_RULES that an existing .gitattributes does not (or no longer) satisfy.
+def rule_of(name):
+    """The GA_RULES pattern that is meant to cover this shim file."""
+    return "*.cmd" if name.endswith(".cmd") else name
 
-    git applies the LAST line that matches a path, so for each required pattern only the last line
-    naming exactly that pattern counts: a later `flash_pkob4 -text` or `eol=crlf` defeats an earlier
-    correct line. (A broader glob such as `*` placed after it is not detected -- that would need git
-    itself; appending the rules at the end, as copy mode does, always wins over such a glob.)"""
-    last = {}
+
+def attrs_from_git(dest):
+    """What git REALLY applies to each shim file in DEST: {name: {"text": v, "eol": v}} from
+    `git check-attr`, which honours every .gitattributes up the tree, .git/info/attributes and
+    core.attributesFile, and last-match-wins across broad globs like `*`. None when git cannot answer
+    (not installed, DEST missing, or not inside a work tree)."""
+    if not os.path.isdir(dest):
+        return None
+    try:
+        r = subprocess.run(["git", "-C", dest, "check-attr", "text", "eol", "--", *SHIM_EOL],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    got = {n: {"text": "unspecified", "eol": "unspecified"} for n in SHIM_EOL}
+    for line in r.stdout.splitlines():
+        try:
+            path, attr, val = line.rsplit(": ", 2)
+        except ValueError:
+            return None
+        if path in got:
+            got[path][attr] = val
+    return got
+
+
+def attrs_in_file(text, name):
+    """Fallback when git cannot be asked: the `text`/`eol` attributes `name` gets from this one
+    .gitattributes text -- the LAST matching line wins, per attribute, as in git. It understands plain
+    basename globs (`*`, `*.cmd`, `flash_*`), which is all a flat vendored folder uses; it is an
+    approximation of git's matcher, which is why git is asked first."""
+    got = {"text": "unspecified", "eol": "unspecified"}
     for line in text.splitlines():
-        tok = line.split("#", 1)[0].split()
-        if tok:
-            last[tok[0]] = set(tok[1:])
-    return [(p, a) for p, a in GA_RULES if not set(a) <= last.get(p, set())]
+        tok = line.split()
+        if not tok or tok[0].startswith(("#", "[attr]")):
+            continue
+        pat = tok[0].lstrip("/")
+        if "/" in pat or not fnmatch.fnmatchcase(name, pat):
+            continue
+        for t in tok[1:]:
+            if t == "binary":                       # macro for -diff -merge -text
+                got["text"] = "unset"
+            elif t.startswith("-") and t[1:] in got:
+                got[t[1:]] = "unset"
+            elif t.startswith("!") and t[1:] in got:
+                got[t[1:]] = "unspecified"
+            elif "=" in t:
+                k, v = t.split("=", 1)
+                if k in got:
+                    got[k] = v
+            elif t in got:
+                got[t] = "set"
+    return got
+
+
+def ga_missing(dest, text):
+    """([GA_RULES that do not take effect], how it was judged "git"|"file").
+
+    A shim is fine when it comes out with the required `eol` and `text` is not switched off; it does
+    not matter WHICH line achieves that. A rule is reported when it is absent, commented out, or
+    overridden later in the file by the same pattern or by a broader glob such as `* text eol=crlf`."""
+    got, how = attrs_from_git(dest), "git"
+    if got is None:
+        got, how = {n: attrs_in_file(text, n) for n in SHIM_EOL}, "file"
+    bad = {rule_of(n) for n, eol in SHIM_EOL.items() if got[n]["eol"] != eol or got[n]["text"] == "unset"}
+    return [(p, a) for p, a in GA_RULES if p in bad], how
 
 
 def sync_gitattributes(dest, check):
-    """Make sure DEST/.gitattributes carries the LF/CRLF rules the shims need; return 1 if --check
-    found it missing or incomplete. Copy mode creates the file, or APPENDS the missing rules to an
-    existing one (never rewrites the repo's own rules; appended lines win because git uses the last
-    match)."""
+    """Make sure DEST/.gitattributes makes the shims come out LF and the .cmd files CRLF; return 1 if
+    --check found it missing or ineffective. Copy mode creates the file, or APPENDS the rules that do
+    not take effect to an existing one (never rewrites the repo's own rules; appended lines win
+    because git uses the last match), then re-checks that they really took effect."""
     ga = os.path.join(dest, ".gitattributes")
     cur = None
     if os.path.exists(ga):
         with open(ga, "rb") as fh:
             cur = fh.read().decode("utf-8", errors="replace")
-    missing = GA_RULES if cur is None else ga_missing(cur)
-    if not missing:
-        return 0
-    if check:
-        what = "MISSING  .gitattributes" if cur is None else \
-            "DIFFERS  .gitattributes (lacks: " + ", ".join(f"{p} {' '.join(a)}" for p, a in missing) + ")"
-        print(what)
-        return 1
-    os.makedirs(dest, exist_ok=True)
     if cur is None:
-        text = GITATTRIBUTES
-        eol = "\n"
+        if check:
+            print("MISSING  .gitattributes")
+            return 1
+        missing, new = GA_RULES, GITATTRIBUTES
     else:
+        missing, how = ga_missing(dest, cur)
+        if not missing:
+            return 0
+        if check:
+            print("DIFFERS  .gitattributes (missing or overridden: "
+                  + ", ".join(f"{p} {' '.join(a)}" for p, a in missing) + f"; judged by {how})")
+            return 1
         eol = "\r\n" if "\r\n" in cur else "\n"  # keep the file's own line-ending style
-        text = ("" if cur == "" or cur.endswith("\n") else eol) + GA_COMMENT + eol \
+        add = ("" if cur == "" or cur.endswith("\n") else eol) + GA_COMMENT + eol \
             + "".join(f"{p} {' '.join(a)}{eol}" for p, a in missing)
-    with open(ga, "ab" if cur is not None else "wb") as fh:
-        fh.write(text.encode("utf-8"))
+        new = cur + add
+    os.makedirs(dest, exist_ok=True)
+    with open(ga, "wb") as fh:
+        fh.write(new.encode("utf-8"))
     print("wrote    .gitattributes" if cur is None else
           "updated  .gitattributes (+" + ", ".join(p for p, _ in missing) + ")")
+    still, how = ga_missing(dest, new)
+    if still:  # something outside this file (info/attributes, a deeper file) still wins
+        print("DIFFERS  .gitattributes (still overridden after the update: "
+              + ", ".join(p for p, _ in still) + f"; judged by {how})")
+        return 1
     return 0
 
 

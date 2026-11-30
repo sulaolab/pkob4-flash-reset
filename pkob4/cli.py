@@ -13,10 +13,11 @@ exit codes (same meaning as the old exes)
   3 operation failed (no PKOB4 connected for --list, device mismatch, erase/verify failure, script error,
     all probes failed)
   5 unexpected exception
-  6 the operation itself succeeded but the target could not be left running: ExitTMOD or the MCLR
-    release failed (flash --reset-after-flash, reset, UDID read, or any board of a --probe). Not
-    retried; replug / power-cycle. For --probe it outranks 0 and 3: one stuck board is reported even
-    if the others read fine.
+  6 the target may have been left held in reset: ExitTMOD or the MCLR release failed (flash
+    --reset-after-flash, reset, UDID read, or any board of a --probe), either after the operation
+    succeeded or while an error was being handled (the message then quotes that original error).
+    Not retried; replug / power-cycle. For --probe it outranks 0 and 3: one stuck board is
+    reported even if the others read fine.
 default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
@@ -67,7 +68,7 @@ def _common(ap):
 
 def _list(probe=False, only=None, probe_all=False):
     from . import ops
-    from .gen4 import list_serials
+    from .gen4 import ReleaseError, list_serials
     sns = list_serials()
     if not sns:
         print("No PKOB4 debugger found (USB VID_04D8&PID_810B). Is a board connected?")
@@ -105,6 +106,9 @@ def _list(probe=False, only=None, probe_all=False):
                     stuck += 1
                 else:
                     ok += 1
+        except ReleaseError as e:  # the probe failed AND the board may be held in reset
+            print(f"  {s}   <probe failed: {e}>")
+            stuck += 1
         except Exception as e:  # keep probing the others
             print(f"  {s}   <probe failed: {e}>")
     # A board left held in reset is the worst outcome of a probe, so it outranks "some probes read OK".
@@ -176,6 +180,9 @@ def flash_main(argv):
     from intelhex import IntelHex
     from . import ops
     h = IntelHex(a.hex)
+    if not h.segments():  # decided before any PKOB4 is opened: an empty image must not even reset the board
+        print(f"[flash] {a.hex} contains no data: nothing to program (the target was not touched)", flush=True)
+        return FAILED
 
     def body():
         with ops.open_tool(a.serial) as pk:

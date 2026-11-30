@@ -114,11 +114,29 @@ class TargetEntry(Base):
         self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])
         self.assertIsInstance(t.leave_error, ReleaseError)
 
-    def test_leave_error_does_not_mask_the_original_exception(self):
+    def test_failed_leave_while_handling_an_error_is_a_release_error_that_quotes_it(self):
+        # review round 3, P1-3: the target may be held in reset, which outranks the original error and
+        # must not look like an ordinary (retryable) failure -- but what went wrong first stays visible.
         pk = FakePk(fail={"ExitTMOD": usb.core.USBError("gone")})
-        with self.assertRaisesRegex(ValueError, "original"):
+        with self.assertRaises(ReleaseError) as cm:
             with ops.Target(pk):
                 raise ValueError("original")
+        self.assertIsInstance(cm.exception.__cause__, ValueError)
+        self.assertIn("ValueError: original", str(cm.exception))
+        self.assertIn("stuck in reset", str(cm.exception))
+
+    def test_a_clean_leave_keeps_the_original_exception_unchanged(self):
+        pk = FakePk()
+        with self.assertRaisesRegex(ValueError, "^original$"):
+            with ops.Target(pk):
+                raise ValueError("original")
+
+    def test_keyboard_interrupt_is_never_converted(self):
+        pk = FakePk(fail={"ExitTMOD": usb.core.USBError("gone")})
+        with self.assertRaises(KeyboardInterrupt):
+            with ops.Target(pk):
+                raise KeyboardInterrupt
+        self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])  # still left ICSP
 
     def test_held_in_reset_when_release_false(self):
         pk = FakePk()
@@ -135,13 +153,15 @@ class TargetEntry(Base):
         self.assertEqual(pk.calls[-3:], ["EnterTMOD_LV", "ExitTMOD", "ReleaseMCLR"])
         self.assertFalse(t.in_tmod)
 
-    def test_lost_enter_tmod_reply_with_dead_usb_keeps_the_original_error(self):
+    def test_lost_enter_tmod_reply_with_dead_usb_is_a_release_error_that_quotes_the_timeout(self):
         pk = FakePk(fail={"EnterTMOD_LV": usb.core.USBTimeoutError("no reply"),
                           "ExitTMOD": usb.core.USBError("gone"), "ReleaseMCLR": usb.core.USBError("gone")})
         t = ops.Target(pk)
-        with self.assertRaises(usb.core.USBTimeoutError):  # not masked by the failed cleanup
+        with self.assertRaises(ReleaseError) as cm:  # review round 3, P1-3: not an ordinary failure
             t.__enter__()
         self.assertEqual(pk.calls[-3:], ["EnterTMOD_LV", "ExitTMOD", "ReleaseMCLR"])  # both still tried
+        self.assertIsInstance(cm.exception.__cause__, usb.core.USBTimeoutError)  # original error kept
+        self.assertIn("no reply", str(cm.exception))
         self.assertIsInstance(t.leave_error, ReleaseError)
 
     def test_failure_before_enter_tmod_does_not_touch_icsp(self):
@@ -210,12 +230,67 @@ class ImageValidation(unittest.TestCase):
                         t.program(self.hexof(*segs), full=full, log=lambda s: None)
                     self.assertEqual(pk.calls[before:], [])  # no ReadProgmem, no Erase*, no Write*
 
+    def test_empty_image_is_refused_before_any_erase_full_or_fast(self):  # review round 3, P1-1
+        # (IntelHex() with no data records, e.g. a HEX that holds only the EOF record)
+        for full in (True, False):
+            with self.subTest(full=full):
+                pk, t = self.entered()
+                before = len(pk.calls)
+                with self.assertRaisesRegex(Gen4Error, "no data: nothing was erased or written"):
+                    t.program(IntelHex(), full=full, log=lambda s: None)
+                self.assertEqual(pk.calls[before:], [])  # no EraseChip, no ReadProgmem, nothing
+
+    def test_empty_image_classify_is_refused_too(self):
+        _, t = self.entered()
+        with self.assertRaisesRegex(Gen4Error, "no data"):
+            t.classify(IntelHex())
+
     def test_unknown_device_cannot_classify(self):
         pk = FakePk(devid=0x1234)
         t = ops.Target(pk)
         t.__enter__()
         with self.assertRaisesRegex(Gen4Error, "not in the installed DFPs"):
             t.classify(self.hexof((0x801000, 4)))
+
+
+class PulseReset(unittest.TestCase):
+    """review round 3, P1-2: MCLR release is owed from the moment HoldMCLR is SENT."""
+
+    def test_good_pulse(self):
+        pk = FakePk()
+        with mock.patch.object(ops.time, "sleep"):
+            ops.pulse_reset(pk)
+        self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR"])
+
+    def test_lost_hold_reply_still_releases_and_keeps_the_original_error(self):
+        pk = FakePk(fail={"HoldMCLR": usb.core.USBTimeoutError("no reply")})
+        with mock.patch.object(ops.time, "sleep"):
+            with self.assertRaises(usb.core.USBTimeoutError):
+                ops.pulse_reset(pk)
+        self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR"])
+
+    def test_lost_hold_reply_and_failed_release_is_a_release_error_quoting_the_first(self):
+        pk = FakePk(fail={"HoldMCLR": usb.core.USBTimeoutError("no reply"), "ReleaseMCLR": usb.core.USBError("gone")})
+        with mock.patch.object(ops.time, "sleep"):
+            with self.assertRaises(ReleaseError) as cm:
+                ops.pulse_reset(pk)
+        self.assertIsInstance(cm.exception.__cause__, usb.core.USBTimeoutError)
+        self.assertIn("no reply", str(cm.exception))
+        self.assertIn("stuck in reset", str(cm.exception))
+
+    def test_interrupt_while_held_still_releases(self):
+        pk = FakePk()
+        with mock.patch.object(ops.time, "sleep", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                ops.pulse_reset(pk)
+        self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR"])
+
+    def test_release_failure_after_a_good_hold_is_a_release_error(self):
+        pk = FakePk(fail={"ReleaseMCLR": usb.core.USBError("gone")})
+        with mock.patch.object(ops.time, "sleep"):
+            with self.assertRaises(ReleaseError):
+                ops.pulse_reset(pk)
+        self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR"])  # tried once, not twice
 
 
 class DataSession(unittest.TestCase):
@@ -412,6 +487,67 @@ class ExitCodes(Base):
             rc, out, _ = self.run_cli(cli.udid_main, ["--serial", "S", "--device", "33AK512MPS512"], FakePk())
             self.assertEqual(rc, 0)
             self.assertIn("UDID128=", out)
+
+    def test_flash_with_an_empty_hex_fails_without_touching_the_board(self):  # review round 3, P1-1
+        f = tempfile.NamedTemporaryFile(suffix=".hex", delete=False)
+        f.write(b":00000001FF\n")  # a valid HEX that holds only the end-of-file record
+        f.close()
+        self.addCleanup(os.unlink, f.name)
+        opened = []
+        with mock.patch.object(ops, "open_tool", side_effect=lambda s: opened.append(s)):
+            rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", f.name, "--retry", "2"])
+        self.assertEqual(rc, 3)
+        self.assertEqual(opened, [])  # no PKOB4 opened, so the target was not even reset
+        self.assertIn("contains no data", out)
+
+    def test_cleanup_failure_after_a_lost_enter_tmod_reply_is_6_and_not_retried(self):  # review round 3, P1-3
+        dead = {"EnterTMOD_LV": usb.core.USBTimeoutError("no reply"),
+                "ExitTMOD": usb.core.USBError("gone"), "ReleaseMCLR": usb.core.USBError("gone")}
+        for fn, argv in ((cli.udid_main, ["--serial", "S"]),
+                         (cli.udid_main, ["--serial", "S", "--verbose"]),
+                         (cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(), "--retry", "2"])):
+            with self.subTest(fn=fn.__name__, argv=argv):
+                pk = FakePk(fail=dead)
+                rc, out, err = self.run_cli(fn, argv, pk)
+                self.assertEqual(rc, 6)
+                self.assertEqual(pk.calls.count("EnterTMOD_LV"), 1)  # NOT retried on a target that may be stuck
+                self.assertIn("no reply", out + err)  # the original error is still reported
+                self.assertIn("stuck in reset", out + err)
+
+    def test_cleanup_ok_after_a_lost_enter_tmod_reply_is_an_ordinary_retryable_failure(self):
+        pk = FakePk(fail={"EnterTMOD_LV": usb.core.USBTimeoutError("no reply")})
+        rc, _, _ = self.run_cli(cli.udid_main, ["--serial", "S"], pk)  # default retry 1 -> 2 attempts
+        self.assertEqual((rc, pk.calls.count("EnterTMOD_LV")), (3, 2))
+
+    def test_flash_cleanup_failure_after_a_failed_program_is_6_and_not_retried(self):  # review round 3, P1-3
+        pk = FakePk(fail={"ExitTMOD": usb.core.USBError("gone")})  # release=False (default): only ExitTMOD runs
+        with mock.patch.object(ops.Target, "program", side_effect=Gen4Error("verify failed: 3 bytes differ")) as prog:
+            rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(), "--retry", "2"], pk)
+        self.assertEqual((rc, prog.call_count), (6, 1))
+        self.assertIn("verify failed", out)
+
+    def test_probe_enter_failure_with_failed_cleanup_counts_as_stuck(self):
+        dead = {"EnterTMOD_LV": usb.core.USBTimeoutError("no reply"),
+                "ExitTMOD": usb.core.USBError("gone"), "ReleaseMCLR": usb.core.USBError("gone")}
+        rc, out, _ = self.probe({"A": FakePk(fail=dead), "B": FakePk()}, "A,B")
+        self.assertEqual(rc, 6)
+        self.assertIn("Device Id 0xa77c", out)  # B was still probed
+
+    def test_reset_lost_hold_reply_with_ok_release_is_a_retryable_failure(self):  # review round 3, P1-2
+        pk = FakePk(fail={"HoldMCLR": usb.core.USBTimeoutError("no reply")})
+        with mock.patch.object(ops.time, "sleep"):
+            rc, _, _ = self.run_cli(cli.reset_main, ["--serial", "S"], pk)  # default retry 1
+        self.assertEqual(rc, 3)
+        self.assertEqual(pk.calls, ["HoldMCLR", "ReleaseMCLR", "HoldMCLR", "ReleaseMCLR"])  # released after EACH
+
+    def test_reset_lost_hold_reply_with_failed_release_is_6_and_not_retried(self):
+        pk = FakePk(fail={"HoldMCLR": usb.core.USBTimeoutError("no reply"),
+                          "ReleaseMCLR": usb.core.USBError("gone")})
+        with mock.patch.object(ops.time, "sleep"):
+            rc, out, _ = self.run_cli(cli.reset_main, ["--serial", "S"], pk)
+        self.assertEqual(rc, 6)
+        self.assertEqual(pk.calls.count("HoldMCLR"), 1)
+        self.assertIn("no reply", out)
 
     def test_flash_release_failure_is_6_and_not_retried(self):  # review P2-1
         pk = FakePk(fail={"ReleaseMCLR": usb.core.USBError("gone")})

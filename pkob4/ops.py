@@ -48,12 +48,21 @@ class Target:
                 if self.device["name"].lower() not in same:
                     raise Gen4Error(f"{self.device['name']}: its scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
                 self.device = dict(self.device, name=same[self.device["name"].lower()])
-        except BaseException:
+        except BaseException as e:
             # `with` does not call __exit__ when __enter__ raises: ICSP is already entered (MCLR low),
             # so leave it and let the target run again before reporting the error.
-            self.leave(release=True)
+            self._leave_after_failure(e, release=True)
             raise
         return self
+
+    def _leave_after_failure(self, exc, release=None):
+        """Leave ICSP because `exc` is being raised. If leaving failed too the target may be held in
+        reset, which matters more to the caller than the original error and must not be retried as an
+        ordinary failure: raise a ReleaseError (exit 6) that carries the original error's text and
+        chains it as __cause__. A KeyboardInterrupt/SystemExit is never converted."""
+        self.leave(release)
+        if self.leave_error and isinstance(exc, Exception):
+            raise ReleaseError(f"{self.leave_error} (while handling {type(exc).__name__}: {exc})") from exc
 
     def leave(self, release=None):
         """ExitTMOD, then (optionally) release MCLR. Each step is attempted even if the previous one
@@ -72,8 +81,11 @@ class Target:
                 self.leave_error = self.leave_error or ReleaseError(
                     f"{what} failed ({e}): the target may be stuck in reset -- replug / power-cycle the board")
 
-    def __exit__(self, *exc):
-        self.leave()
+    def __exit__(self, et, ev, tb):
+        if ev is None:
+            self.leave()  # a failure here is left in self.leave_error for the caller to report
+        else:
+            self._leave_after_failure(ev)  # may replace ev by a ReleaseError chained to it
 
     @property
     def name(self):
@@ -114,6 +126,10 @@ class Target:
         whatever the DFP declares.
         """
         self.regions()  # raises when the DevID is not in the installed DFPs (memory map unknown)
+        if not h.segments():
+            # Nothing to write: a full flash would still run EraseChip and then "verify" zero bytes,
+            # i.e. blank the chip and report success.
+            raise Gen4Error("HEX file contains no data: nothing was erased or written")
         code, cfg = _merge(self.device["code"]), _merge(self.device["config"])
         inside = lambda runs, s, e: any(lo <= s and e <= hi for lo, hi in runs)
         prog, conf, stray = [], [], []
@@ -219,14 +235,29 @@ def _runs(pages):
     return runs
 
 
-def pulse_reset(pk, ms=50):
-    pk.script("HoldMCLR", OP_MCLR_LOW)
-    time.sleep(ms / 1000)
+def _release_mclr(pk):
     try:
         pk.script("ReleaseMCLR", OP_MCLR_HIGH)
     except Exception as e:  # noqa: BLE001
         raise ReleaseError(f"ReleaseMCLR failed ({e}): the target may be stuck in reset -- "
                            "replug / power-cycle the board") from e
+
+
+def pulse_reset(pk, ms=50):
+    try:
+        # The PKOB4 may execute HoldMCLR (MCLR low) although its reply is lost, and Ctrl+C can land
+        # while the line is held: so the release is owed from the moment HoldMCLR is SENT.
+        pk.script("HoldMCLR", OP_MCLR_LOW)
+        time.sleep(ms / 1000)
+    except BaseException as first:
+        try:
+            _release_mclr(pk)
+        except ReleaseError as stuck:  # not retryable (exit 6); keep what went wrong first
+            if isinstance(first, Exception):
+                raise ReleaseError(f"{stuck} (while handling {type(first).__name__}: {first})") from first
+            raise
+        raise  # released fine: the original error stands (and may be retried)
+    _release_mclr(pk)
 
 
 def open_tool(serial):
