@@ -1,0 +1,3 @@
+#!/bin/sh
+# read_udid_pkob4 -- Java-free replacement of the old read_udid_pkob4.exe (calls the Python GEN4 tool)
+exec "${PKOB4_PYTHON:-python}" -u "$(dirname "$0")/pkob4_cli.py" udid "$@"

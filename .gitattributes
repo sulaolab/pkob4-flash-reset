@@ -1,0 +1,5 @@
+# POSIX shell shims must stay LF (bash cannot run a CRLF shebang script)
+flash_pkob4 text eol=lf
+reset_pkob4 text eol=lf
+read_udid_pkob4 text eol=lf
+*.cmd text eol=crlf

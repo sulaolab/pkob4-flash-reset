@@ -1,0 +1,75 @@
+# pkob4 (Python) -- Java-free flash / reset / UDID for dsPIC33AK Curiosity boards
+
+Drop-in replacement for the retired `flash_pkob4.exe` / `reset_pkob4.exe` / `read_udid_pkob4.exe`
+(35 MB each, which drove MPLAB X `mdb` / `ipecmdboost` Java). This version talks to the PKOB4
+directly over USB (GEN4 protocol, WinUSB via libusb). The old C# sources are in `legacy_csharp/`.
+
+## Requirements
+- Windows, Python 3.10+, `python -m pip install -r requirements.txt` (pyusb, libusb-package, intelhex)
+- MPLAB X installed as before: the GEN4 scripts are read **at run time** from the installed
+  PKOB4 tool pack (`PKOB4_TP/<ver>/firmware/scripts.xml`) and the memory map from the installed
+  dsPIC33AK DFPs. First run extracts them (~12 s) into `%LOCALAPPDATA%\pkob4tool`.
+  Nothing Microchip-authored is shipped here.
+
+## Usage (same options and exit codes as the old exes)
+```powershell
+.\flash_pkob4.cmd --serial <SN> --hex <file.hex> [--reset-after-flash] [--fast] [--backup-before OUT.hex]
+.\reset_pkob4.cmd --serial <SN>
+.\read_udid_pkob4.cmd --serial <SN>                 # UDID1..4, UDID128, Serial:, Device:
+.\reset_pkob4.cmd --list                            # USB enumeration only
+.\reset_pkob4.cmd --list --probe --serial <SN>[,<SN>]   # identify by Device ID (RESETS those boards)
+```
+From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
+`--device` is optional everywhere: the chip is always identified from its Device ID (see "Device type" below).
+Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device --check-java --shutdown-boost --clean-java`.
+
+| exit | meaning |
+|---|---|
+| 0 | ok |
+| 1 | invalid arguments (incl. `--probe` without `--serial`, and a negative or non-numeric `--retry`) |
+| 2 | not found: PKOB4 serial, HEX file, MPLAB packs (scripts.xml / DFP), Python package |
+| 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, HEX outside the chip's memory map, erase/verify failure, script error, every probe failed |
+| 5 | unexpected exception |
+| 6 | the target may have been left held in reset: ExitTMOD / MCLR release failed, either after the operation succeeded or while an error was being handled (the message then quotes that original error). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed. For `--probe`, one board that could not be released gives exit 6 even if the others read fine |
+
+Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after ICSP entry always leaves
+ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
+This includes a lost `EnterTMOD_LV` or `HoldMCLR` reply (the PKOB4 may have executed it although the answer never
+arrived, so the target may already be in ICSP / held in reset): `ExitTMOD` + MCLR release are still attempted. If that
+cleanup fails too, the exit is 6 (not retried) and the message quotes the original error.
+
+## Device type (`--device`)
+The PKOB4 does not know which chip is on the DIM (it only knows the base board; its firmware reply, USB strings and
+`scripts.xml` carry no target name). The only firmware-independent source is the **Device ID read over ICSP**
+(~0.3 s, resets the target); the name is looked up in the installed DFPs. So `--device` is never needed:
+- `flash_pkob4`: omit it and the detected device is printed (`target dsPIC33AK512MPS512 (...; auto-detected from the Device ID)`).
+  Give it (`dsPIC33AK512MPS512` or `33AK512MPS512`, any case) as a **guard**: if the Device ID names another chip the flash is
+  refused (exit 3) before anything is erased, and the target is released so the old image keeps running. Use it to stop an image
+  built for one chip from going onto a swapped DIM.
+- `read_udid_pkob4`: the same optional guard.
+- `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
+  token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
+
+## Tests / vendoring
+- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
+- `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo
+  and makes sure its `.gitattributes` really makes the shims LF and the `.cmd` files CRLF (creates it, or appends
+  the rules that do not take effect to an existing one, and re-checks). "Takes effect" is judged by `git check-attr`
+  when the folder is inside a work tree (so a later `* text eol=crlf`, a parent `.gitattributes` or
+  `.git/info/attributes` are all accounted for), else by reading the file. Add `--check` to prove a vendored copy
+  equals the source of truth, including that.
+
+## Behaviour
+- Every operation that touches the target **resets it** (ICSP entry holds MCLR).
+- `flash` default = chip erase + program memory + configuration words + full verify (what `mdb program` did);
+  the target is left **held in reset** unless `--reset-after-flash`. `--fast` erases only the pages the HEX touches
+  and refuses if the configuration words on the chip differ from the HEX.
+- Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
+  (reset + vector + code sectors, or one configuration sector). A HEX with an address outside it (address 0,
+  the OTP/unique-ID zones, a gap between sectors) is refused with exit 3 and nothing is erased or written.
+  A HEX with no data at all is refused the same way, before the board is even opened.
+  The device list is cached per DFP version and cache-layout version (`devices_v<N>_...json`).
+- No power command is ever sent (Curiosity boards are self-powered; target Vdd must read >= 2.7 V).
+- Stale replies are drained on open and close (a left-over zero-length packet makes a later mdb/ipecmd fail).
+- Measured on dsPIC33AK512MPS512 (2026-11-30): UDID 1.3 s, reset 0.9 s, flash 11.7 s (chip erase) / 7.7 s (`--fast`),
+  vs 45 s / 15-30 s / 40 s with the Java path.

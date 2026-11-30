@@ -1,0 +1,264 @@
+"""Operations on a dsPIC33AK target through a PKOB4: identify, reset, read, back up, program.
+
+Every operation that enters ICSP RESETS the target (MCLR is held during test-mode entry).
+"""
+import struct
+import time
+
+from intelhex import IntelHex
+
+from . import packs
+from .gen4 import OP_MCLR_HIGH, OP_MCLR_LOW, Gen4Error, Pkob4, ReleaseError
+
+PAGE, ROW, QW = 0x1000, 0x200, 0x10
+UDID_ADDR = 0x7F2BE0
+PART2 = 0xC00000            # dual-partition alias region (not read in backup)
+
+
+class Target:
+    """ICSP session: enter test mode on __enter__, exit + (optionally) release MCLR on __exit__."""
+
+    def __init__(self, pk, release=True, min_vdd_mv=2700):
+        self.pk, self.release, self.min_vdd = pk, release, min_vdd_mv
+        self.scr, self.identical, self.scripts_src = packs.load_scripts()
+        self.devid = None
+        self.device = None
+        self.in_tmod = False
+        self.leave_error = None   # set if leaving ICSP / releasing MCLR failed (see leave())
+
+    def __enter__(self):
+        self.fw = self.pk.fw_info()
+        self.vdd = self.pk.target_vdd_mv()
+        if self.vdd < self.min_vdd:
+            raise Gen4Error(f"target Vdd {self.vdd} mV < {self.min_vdd} mV -- not entering ICSP")
+        self.pk.script("SetSpeedFromDevice", self.scr["SetSpeedFromDevice"])
+        # From the moment EnterTMOD_LV is SENT the target may be in ICSP (MCLR low), even if the USB
+        # reply is lost or times out: the PKOB4 executes the script regardless. So the "must leave"
+        # state starts before the send, not after a good reply, and every failure from here on
+        # (including EnterTMOD_LV's own) tries ExitTMOD + MCLR release. If the script never reached
+        # the target, those two are harmless no-ops.
+        self.in_tmod = True
+        try:
+            self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
+            rx = self.pk.script("GetDeviceID", self.scr["GetDeviceID"])
+            self.devid = struct.unpack_from("<I", rx, 24)[0] & 0xFFFF
+            self.device = packs.load_devices().get(self.devid)
+            if self.device:
+                same = {p.lower(): p for p in self.identical}  # edc names are upper-case (DSPIC33AK...)
+                if self.device["name"].lower() not in same:
+                    raise Gen4Error(f"{self.device['name']}: its scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
+                self.device = dict(self.device, name=same[self.device["name"].lower()])
+        except BaseException as e:
+            # `with` does not call __exit__ when __enter__ raises: ICSP is already entered (MCLR low),
+            # so leave it and let the target run again before reporting the error.
+            self._leave_after_failure(e, release=True)
+            raise
+        return self
+
+    def _leave_after_failure(self, exc, release=None):
+        """Leave ICSP because `exc` is being raised. If leaving failed too the target may be held in
+        reset, which matters more to the caller than the original error and must not be retried as an
+        ordinary failure: raise a ReleaseError (exit 6) that carries the original error's text and
+        chains it as __cause__. A KeyboardInterrupt/SystemExit is never converted."""
+        self.leave(release)
+        if self.leave_error and isinstance(exc, Exception):
+            raise ReleaseError(f"{self.leave_error} (while handling {type(exc).__name__}: {exc})") from exc
+
+    def leave(self, release=None):
+        """ExitTMOD, then (optionally) release MCLR. Each step is attempted even if the previous one
+        failed; the first failure is kept in self.leave_error instead of being raised, so it can never
+        mask the error that triggered the exit and the caller can report it (exit code 6)."""
+        if not self.in_tmod:
+            return
+        self.in_tmod = False
+        release = self.release if release is None else release
+        for what, scr in (("ExitTMOD", self.scr["ExitTMOD"]), ("ReleaseMCLR", OP_MCLR_HIGH)):
+            if what == "ReleaseMCLR" and not release:
+                continue
+            try:
+                self.pk.script(what, scr)  # ExitTMOD ends with MCLR low
+            except Exception as e:  # noqa: BLE001
+                self.leave_error = self.leave_error or ReleaseError(
+                    f"{what} failed ({e}): the target may be stuck in reset -- replug / power-cycle the board")
+
+    def __exit__(self, et, ev, tb):
+        if ev is None:
+            self.leave()  # a failure here is left in self.leave_error for the caller to report
+        else:
+            self._leave_after_failure(ev)  # may replace ev by a ReleaseError chained to it
+
+    @property
+    def name(self):
+        return self.device["name"] if self.device else f"unknown(DevID 0x{self.devid:04X})"
+
+    # -- memory -----------------------------------------------------------------------------------
+    def read(self, addr, n, chunk=4096):
+        out = bytearray()
+        while n:
+            k = min(chunk, n)
+            out += self.pk.upload("ReadProgmem", self.scr["ReadProgmem"], struct.pack("<II", addr, k), k)
+            addr, n = addr + k, n - k
+        return bytes(out)
+
+    def udid(self):
+        w = struct.unpack("<4I", self.read(UDID_ADDR, 16))
+        return w
+
+    def regions(self):
+        if not self.device:
+            raise Gen4Error(f"DevID 0x{self.devid:04X} not in the installed DFPs -- memory map unknown")
+        code = [r for r in self.device["code"] if r[0] < PART2]
+        flash = (min(lo for lo, _ in code) & ~(PAGE - 1), max(hi for _, hi in code))
+        return flash, self.device["config"]
+
+    def classify(self, h):
+        """Split the HEX into (program segments, config segments), refusing anything the DFP does not
+        declare as memory. Runs BEFORE any erase: a HEX with a wrong address must never cost the chip
+        its contents (full flash erases the whole chip first, and the stray write/verify only fails
+        afterwards).
+
+        Every segment must lie completely inside ONE merged code run (Reset + Vector + Code sectors:
+        0x800000-0x800004, 0x800004-0x801000, 0x801000-end -- a real image is one contiguous segment
+        across all three) or ONE merged config run. The test is on the HEX's own data bytes: the
+        page/row rounding done later for erase/write is padding and is not checked. Anything the DFP
+        does not declare as program or config memory (below 0x7F3000, the OTP/unique-ID/test zones,
+        gaps between config pieces, the hole before PART2) is refused. PART2 (dual-partition) code is
+        whatever the DFP declares.
+        """
+        self.regions()  # raises when the DevID is not in the installed DFPs (memory map unknown)
+        if not h.segments():
+            # Nothing to write: a full flash would still run EraseChip and then "verify" zero bytes,
+            # i.e. blank the chip and report success.
+            raise Gen4Error("HEX file contains no data: nothing was erased or written")
+        code, cfg = _merge(self.device["code"]), _merge(self.device["config"])
+        inside = lambda runs, s, e: any(lo <= s and e <= hi for lo, hi in runs)
+        prog, conf, stray = [], [], []
+        for s, e in h.segments():
+            if inside(code, s, e):
+                prog.append((s, e))
+            elif inside(cfg, s, e):
+                conf.append((s, e))
+            else:
+                stray.append((s, e))
+        if stray:
+            shown = ", ".join(f"0x{s:06X}-0x{e - 1:06X}" for s, e in stray[:3])
+            raise Gen4Error(f"HEX has {len(stray)} segment(s) outside {self.name}'s program/config memory "
+                            f"({shown}{' ...' if len(stray) > 3 else ''}): nothing was erased or written")
+        return prog, conf
+
+    def backup(self, path):
+        flash, config = self.regions()
+        ih, n = IntelHex(), 0
+        for lo, hi in [*config, flash]:
+            data = self.read(lo, hi - lo)
+            for off in range(0, hi - lo, QW):
+                q = data[off:off + QW]
+                if q != b"\xFF" * len(q):
+                    ih.puts(lo + off, q)
+                    n += len(q)
+        ih.write_hex_file(path)
+        return n
+
+    def verify(self, h):
+        bad = []
+        for s, e in h.segments():
+            s4, e4 = s & ~3, (e + 3) & ~3
+            got = self.read(s4, e4 - s4)
+            bad += [(x, h[x], got[x - s4]) for x in range(s, e) if got[x - s4] != h[x]]
+        return bad
+
+    def program(self, h, full=True, log=print):
+        """full=True: EraseChip, program memory, config words, verify (what MPLAB `program` does).
+        full=False: erase only the pages the HEX's program data touches; config must already match."""
+        _, config = self.regions()
+        prog_segs, cfg_segs = self.classify(h)  # validated before the first erase
+        cfg_quads = {}
+        for s, e in cfg_segs:
+            for q in range(s & ~(QW - 1), e, QW):
+                cfg_quads[q] = bytes(h.tobinarray(start=q, end=q + QW - 1))
+        pages = sorted({p for s, e in prog_segs for p in range(s & ~(PAGE - 1), e, PAGE)})
+        t = time.perf_counter()
+        if full:
+            self.pk.script("EraseChip", self.scr["EraseChip"])
+            check = [(lo, hi) for lo, hi in config] + [(p, p + PAGE) for p in pages]
+        else:
+            diff = [q for q, d in cfg_quads.items() if self.read(q, QW) != d]
+            if diff:
+                raise Gen4Error(f"config differs at 0x{diff[0]:06X} ({len(diff)} quad-words): use full erase")
+            for p in _runs(pages):
+                self.pk.script("EraseProgmemRange", self.scr["EraseProgmemRange"], struct.pack("<II", p[0], p[1] - p[0]))
+            check = [(p, p + PAGE) for p in pages]
+        for lo, hi in check:
+            if self.read(lo, hi - lo) != b"\xFF" * (hi - lo):
+                raise Gen4Error(f"erase check failed at 0x{lo:06X}")
+        log(f"erase {'chip' if full else f'{len(pages)} pages'} {time.perf_counter() - t:.1f}s")
+        t = time.perf_counter()
+        for s, e in prog_segs:
+            lo, hi = s & ~(ROW - 1), (e + ROW - 1) & ~(ROW - 1)
+            data = bytes(h.tobinarray(start=lo, end=hi - 1))
+            for off in range(0, len(data), 0x8000):
+                blk = data[off:off + 0x8000]
+                self.pk.download("WriteProgmem", self.scr["WriteProgmem"], struct.pack("<II", lo + off, len(blk)), blk)
+        if full:
+            for q, d in cfg_quads.items():
+                self.pk.download("WriteProgmemWords", self.scr["WriteProgmemWords"], struct.pack("<II", q, QW), d)
+        log(f"write {sum(e - s for s, e in prog_segs)} B + {len(cfg_quads) if full else 0} config quad-words "
+            f"{time.perf_counter() - t:.1f}s")
+        t = time.perf_counter()
+        bad = self.verify(h)
+        log(f"verify {'PASS' if not bad else 'FAIL (%d bytes)' % len(bad)} {time.perf_counter() - t:.1f}s")
+        if bad:
+            x, want, got = bad[0]
+            raise Gen4Error(f"verify failed: {len(bad)} bytes differ, first 0x{x:06X} hex {want:02X} target {got:02X}")
+
+
+def _merge(ranges):
+    """Union of half-open (lo, hi) ranges; overlapping or touching ranges become one run
+    (the AK1024 DFPs declare overlapping code sectors, and config sectors come in adjacent pieces)."""
+    out = []
+    for lo, hi in sorted(map(tuple, ranges)):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [tuple(r) for r in out]
+
+
+def _runs(pages):
+    """Merge sorted page addresses into contiguous (lo, hi) runs."""
+    runs = []
+    for p in pages:
+        if runs and runs[-1][1] == p:
+            runs[-1][1] = p + PAGE
+        else:
+            runs.append([p, p + PAGE])
+    return runs
+
+
+def _release_mclr(pk):
+    try:
+        pk.script("ReleaseMCLR", OP_MCLR_HIGH)
+    except Exception as e:  # noqa: BLE001
+        raise ReleaseError(f"ReleaseMCLR failed ({e}): the target may be stuck in reset -- "
+                           "replug / power-cycle the board") from e
+
+
+def pulse_reset(pk, ms=50):
+    try:
+        # The PKOB4 may execute HoldMCLR (MCLR low) although its reply is lost, and Ctrl+C can land
+        # while the line is held: so the release is owed from the moment HoldMCLR is SENT.
+        pk.script("HoldMCLR", OP_MCLR_LOW)
+        time.sleep(ms / 1000)
+    except BaseException as first:
+        try:
+            _release_mclr(pk)
+        except ReleaseError as stuck:  # not retryable (exit 6); keep what went wrong first
+            if isinstance(first, Exception):
+                raise ReleaseError(f"{stuck} (while handling {type(first).__name__}: {first})") from first
+            raise
+        raise  # released fine: the original error stands (and may be retried)
+    _release_mclr(pk)
+
+
+def open_tool(serial):
+    return Pkob4(serial)
