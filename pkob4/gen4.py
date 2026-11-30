@@ -29,6 +29,10 @@ class Gen4Error(RuntimeError):
     pass
 
 
+class ReleaseError(Gen4Error):
+    """The target could not be left running: ExitTMOD or the MCLR release failed (exit code 6)."""
+
+
 def _backend():
     return libusb_package.get_libusb1_backend()
 
@@ -130,21 +134,36 @@ class Pkob4:
         n = min(struct.unpack_from("<I", rx, 8)[0], 64)
         return rx[16:16 + n].split(b"\0")[0].decode(errors="replace")
 
-    def upload(self, what, scr, params, n):
-        self.script(what, scr, params, SCR_UPLOAD, n)
-        data = b""
+    def abort_session(self):
+        """Best effort: end a GEN4 data session after an error so the tool is not left waiting for
+        data (a stuck download/upload makes the same process's retry and a later mdb/ipecmd fail)."""
         try:
+            self._w(EP_CMD_OUT, struct.pack("<IIII", SCR_DONE, 0, 16, 0))
+            self._r(EP_RSP_IN)
+        except Exception:  # noqa: BLE001 -- already failing; never mask the original error
+            pass
+
+    def upload(self, what, scr, params, n):
+        try:
+            self.script(what, scr, params, SCR_UPLOAD, n)
+            data = b""
             while len(data) < n:
                 data += self._r(EP_DATA_IN, max(n - len(data), 512))
-        finally:
-            self.script_done()
+        except BaseException:
+            self.abort_session()
+            raise
+        self.script_done()
         return data[:n]
 
     def download(self, what, scr, params, data):
-        self.script(what, scr, params, SCR_DOWNLOAD, len(data))
-        for i in range(0, len(data), 4096):
-            self.dev.write(EP_DATA_OUT, data[i:i + 4096], TIMEOUT_MS)
-        st = self.status()
+        try:
+            self.script(what, scr, params, SCR_DOWNLOAD, len(data))
+            for i in range(0, len(data), 4096):
+                self.dev.write(EP_DATA_OUT, data[i:i + 4096], TIMEOUT_MS)
+            st = self.status()
+        except BaseException:
+            self.abort_session()
+            raise
         self.script_done()
         if st != "NONE":
             raise Gen4Error(f"{what}: tool status {st!r}")

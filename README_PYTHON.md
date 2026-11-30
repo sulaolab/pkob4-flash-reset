@@ -26,10 +26,21 @@ Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device 
 | exit | meaning |
 |---|---|
 | 0 | ok |
-| 1 | invalid arguments |
-| 2 | PKOB4 / pack / Python package not found |
-| 3 | operation failed (device mismatch, erase/verify failure, script error) |
+| 1 | invalid arguments (incl. `--probe` without `--serial`) |
+| 2 | not found: PKOB4 serial, HEX file, MPLAB packs (scripts.xml / DFP), Python package |
+| 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, erase/verify failure, script error, every probe failed |
 | 5 | unexpected exception |
+| 6 | the operation succeeded but the target could not be left running (ExitTMOD / MCLR release failed). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed |
+
+Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after ICSP entry always leaves
+ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
+`--device` is checked by `flash_pkob4`, `read_udid_pkob4` and `reset_pkob4`; for reset it costs an ICSP entry
+(which resets and releases the target anyway) instead of a plain MCLR pulse.
+
+## Tests / vendoring
+- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
+- `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo;
+  add `--check` to prove a vendored copy equals the source of truth.
 
 ## Behaviour
 - Every operation that touches the target **resets it** (ICSP entry holds MCLR).

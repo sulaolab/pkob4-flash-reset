@@ -8,7 +8,7 @@ import time
 from intelhex import IntelHex
 
 from . import packs
-from .gen4 import OP_MCLR_HIGH, OP_MCLR_LOW, Gen4Error, Pkob4
+from .gen4 import OP_MCLR_HIGH, OP_MCLR_LOW, Gen4Error, Pkob4, ReleaseError
 
 PAGE, ROW, QW = 0x1000, 0x200, 0x10
 UDID_ADDR = 0x7F2BE0
@@ -24,6 +24,7 @@ class Target:
         self.devid = None
         self.device = None
         self.in_tmod = False
+        self.leave_error = None   # set if leaving ICSP / releasing MCLR failed (see leave())
 
     def __enter__(self):
         self.fw = self.pk.fw_info()
@@ -33,21 +34,41 @@ class Target:
         self.pk.script("SetSpeedFromDevice", self.scr["SetSpeedFromDevice"])
         self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
         self.in_tmod = True
-        rx = self.pk.script("GetDeviceID", self.scr["GetDeviceID"])
-        self.devid = struct.unpack_from("<I", rx, 24)[0] & 0xFFFF
-        self.device = packs.load_devices().get(self.devid)
-        if self.device:
-            same = {p.lower(): p for p in self.identical}  # edc names are upper-case (DSPIC33AK...)
-            if self.device["name"].lower() not in same:
-                raise Gen4Error(f"{self.device['name']}: its scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
-            self.device = dict(self.device, name=same[self.device["name"].lower()])
+        try:
+            rx = self.pk.script("GetDeviceID", self.scr["GetDeviceID"])
+            self.devid = struct.unpack_from("<I", rx, 24)[0] & 0xFFFF
+            self.device = packs.load_devices().get(self.devid)
+            if self.device:
+                same = {p.lower(): p for p in self.identical}  # edc names are upper-case (DSPIC33AK...)
+                if self.device["name"].lower() not in same:
+                    raise Gen4Error(f"{self.device['name']}: its scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
+                self.device = dict(self.device, name=same[self.device["name"].lower()])
+        except BaseException:
+            # `with` does not call __exit__ when __enter__ raises: ICSP is already entered (MCLR low),
+            # so leave it and let the target run again before reporting the error.
+            self.leave(release=True)
+            raise
         return self
 
+    def leave(self, release=None):
+        """ExitTMOD, then (optionally) release MCLR. Each step is attempted even if the previous one
+        failed; the first failure is kept in self.leave_error instead of being raised, so it can never
+        mask the error that triggered the exit and the caller can report it (exit code 6)."""
+        if not self.in_tmod:
+            return
+        self.in_tmod = False
+        release = self.release if release is None else release
+        for what, scr in (("ExitTMOD", self.scr["ExitTMOD"]), ("ReleaseMCLR", OP_MCLR_HIGH)):
+            if what == "ReleaseMCLR" and not release:
+                continue
+            try:
+                self.pk.script(what, scr)  # ExitTMOD ends with MCLR low
+            except Exception as e:  # noqa: BLE001
+                self.leave_error = self.leave_error or ReleaseError(
+                    f"{what} failed ({e}): the target may be stuck in reset -- replug / power-cycle the board")
+
     def __exit__(self, *exc):
-        if self.in_tmod:
-            self.pk.script("ExitTMOD", self.scr["ExitTMOD"])  # ends with MCLR low
-            if self.release:
-                self.pk.script("ReleaseMCLR", OP_MCLR_HIGH)
+        self.leave()
 
     @property
     def name(self):
@@ -156,7 +177,11 @@ def _runs(pages):
 def pulse_reset(pk, ms=50):
     pk.script("HoldMCLR", OP_MCLR_LOW)
     time.sleep(ms / 1000)
-    pk.script("ReleaseMCLR", OP_MCLR_HIGH)
+    try:
+        pk.script("ReleaseMCLR", OP_MCLR_HIGH)
+    except Exception as e:  # noqa: BLE001
+        raise ReleaseError(f"ReleaseMCLR failed ({e}): the target may be stuck in reset -- "
+                           "replug / power-cycle the board") from e
 
 
 def open_tool(serial):

@@ -1,22 +1,28 @@
 """Command-line front ends, argument- and exit-code-compatible with the retired .NET/Java exes.
 
-  flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before]
-  reset_pkob4      --serial SN | --list [--probe]
-  read_udid_pkob4  --serial SN
+  flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before OUT]
+  reset_pkob4      --serial SN [--device D] | --list [--probe --serial SN[,SN] | --probe-all]
+  read_udid_pkob4  --serial SN [--device D]
 Accepted for compatibility and ignored (no Java any more): --timeout --warm-timeout --cold-timeout
 --reset-device --check-java --shutdown-boost --clean-java.
 
-exit codes (unchanged meaning)
-  0 ok  1 invalid arguments  2 PKOB4 / pack / Python dependency not found
-  3 operation failed (incl. device mismatch, verify failure)  5 unexpected exception
-  6 flash OK but releasing the target from reset failed
+exit codes (same meaning as the old exes)
+  0 ok
+  1 invalid arguments
+  2 not found: PKOB4 serial, HEX file, MPLAB packs (scripts.xml / DFP) or a Python package
+  3 operation failed (no PKOB4 connected for --list, device mismatch, erase/verify failure, script error,
+    all probes failed)
+  5 unexpected exception
+  6 the operation itself succeeded but the target could not be left running: ExitTMOD or the MCLR
+    release failed (flash --reset-after-flash, reset, UDID read). Not retried; replug / power-cycle.
+default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
 import os
 import sys
 import time
 
-USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, RESET_AFTER_FLASH_FAILED = 1, 2, 3, 5, 6
+USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED = 1, 2, 3, 5, 6
 
 
 def _deps():
@@ -37,7 +43,7 @@ def _common(ap):
     ap.add_argument("--serial")
     ap.add_argument("--device", help="optional check only: the device is identified from its Device ID")
     ap.add_argument("--list", action="store_true", help="list connected PKOB4 serials (no target contact)")
-    ap.add_argument("--retry", type=int, default=0, help="retries after attempt 1")
+    ap.add_argument("--retry", type=int, default=None, help="retries after attempt 1 (flash 0, reset/udid 1)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     for legacy in ("--timeout", "--warm-timeout", "--cold-timeout", "--reset-device"):
@@ -48,50 +54,66 @@ def _list(probe=False, only=None, probe_all=False):
     from . import ops
     from .gen4 import list_serials
     sns = list_serials()
+    if not sns:
+        print("No PKOB4 debugger found (USB VID_04D8&PID_810B). Is a board connected?")
+        return FAILED
     if not probe:
         print(f"Connected PKOB4 serial(s): {len(sns)}")
         for s in sns:
             print(f"  {s}")
         return 0
     # Probing RESETS the target. Never sweep every board by default: another session may be
-    # running a test on one of them (2026-11-30: a sweep reset a board mid-measurement).
+    # running a test on one of them (2026-11-30: a sweep reset a board under test).
     if only:
-        want = set(only.split(","))
+        want = [x for x in only.split(",") if x]
+        for x in want:
+            if x not in sns:
+                print(f"  {x}   <not connected>")
         sns = [s for s in sns if s in want]
+        if not sns:
+            print("None of the named PKOB4 serials is connected.")
+            return FAILED
     elif not probe_all:
         print("--probe resets each probed board: name them with --serial SN[,SN...] "
               "(or pass --probe-all if you are sure no board is in use)", file=sys.stderr)
         return USAGE_ERR
     print(f"Probing PKOB4: {len(sns)}  (by Device ID -- this resets each probed board)")
+    ok = 0
     for s in sns:
         try:
-            with ops.open_tool(s) as pk, ops.Target(pk) as t:
-                print(f"  {s}   {t.name}   Device Id 0x{t.devid:04x}")
-        except Exception as e:  # keep listing the others
+            with ops.open_tool(s) as pk:
+                t = ops.Target(pk)
+                with t:
+                    print(f"  {s}   {t.name}   Device Id 0x{t.devid:04x}")
+                    ok += 1
+                if t.leave_error:
+                    print(f"  {s}   <probe read OK but {t.leave_error}>")
+        except Exception as e:  # keep probing the others
             print(f"  {s}   <probe failed: {e}>")
-    return 0
+    return 0 if ok else FAILED
 
 
 def _run(tag, a, body):
     """Common attempt loop with the compact '[tag] ...' progress lines the old exes printed."""
+    from .gen4 import ReleaseError
     t0 = time.perf_counter()
     rc = FAILED
     for attempt in range(1, a.retry + 2):
         print(f"[{tag}] attempt {attempt}: serial={a.serial}", flush=True)
         try:
             rc = body()
-        except LookupError as e:
+        except (LookupError, FileNotFoundError) as e:  # PKOB4 / packs not found: retrying cannot help
             print(f"[{tag}] {e}", flush=True)
             rc = NOT_FOUND
             break
-        except FileNotFoundError as e:
+        except ReleaseError as e:  # the target is stuck in reset: not retryable
             print(f"[{tag}] {e}", flush=True)
-            rc = NOT_FOUND
+            rc = LEAVE_FAILED
             break
-        except Exception as e:  # noqa: BLE001 -- Gen4Error, USBError, ...
+        except Exception as e:  # noqa: BLE001 -- Gen4Error, USBError, RuntimeError(device mismatch)...
             print(f"[{tag}] failed: {type(e).__name__}: {e}", flush=True)
             rc = FAILED
-        if rc in (0, RESET_AFTER_FLASH_FAILED):
+        if rc in (0, LEAVE_FAILED):
             break
     verdict = "succeeded" if rc == 0 else "FAILED"
     print(f"[{tag}] done: {tag} {verdict} in {time.perf_counter() - t0:.1f}s  serial={a.serial}  exit={rc}", flush=True)
@@ -113,13 +135,14 @@ def flash_main(argv):
                     help="erase only the pages the HEX touches (config words must already match)")
     ap.add_argument("--backup-before", metavar="OUT_HEX", help="read the whole chip to OUT_HEX first")
     a = ap.parse_args(argv)
+    a.retry = 0 if a.retry is None else a.retry
     if a.list:
         return _list()
     if not a.serial or not a.hex:
         ap.error("--serial and --hex are required")
     if not os.path.isfile(a.hex):
-        print(f"HEX not found: {a.hex}", file=sys.stderr)
-        return USAGE_ERR
+        print(f"HEX file not found: {a.hex}", file=sys.stderr)
+        return NOT_FOUND
     if a.dry_run:
         print(f"[flash] dry run: would program {a.hex} -> {a.serial} ({'pages' if a.fast else 'chip erase'})")
         return 0
@@ -129,12 +152,16 @@ def flash_main(argv):
 
     def body():
         with ops.open_tool(a.serial) as pk:
-            with ops.Target(pk, release=a.reset_after_flash) as t:
+            t = ops.Target(pk, release=a.reset_after_flash)
+            with t:
                 print(f"[flash] target {t.name} (Device Id 0x{t.devid:04X}, Vdd {t.vdd} mV)", flush=True)
                 _check_device(t, a)
                 if a.backup_before:
                     print(f"[flash] backup {t.backup(a.backup_before)} B -> {a.backup_before}", flush=True)
                 t.program(h, full=not a.fast, log=lambda s: print(f"[flash] {s}", flush=True))
+            if t.leave_error:  # programmed and verified, but the target is not running
+                print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)
+                return LEAVE_FAILED
         return 0
 
     return _run("flash", a, body)
@@ -144,11 +171,12 @@ def reset_main(argv):
     ap = argparse.ArgumentParser(prog="reset_pkob4")
     _common(ap)
     ap.add_argument("--probe", action="store_true",
-                    help="with --list --serial SN[,SN]: identify those boards (RESETS them)")
+                    help="with --list --serial SN[,SN]: identify those boards by Device ID (RESETS them)")
     ap.add_argument("--probe-all", action="store_true", help="with --list --probe: every connected board")
     for legacy in ("--check-java", "--shutdown-boost", "--clean-java"):
         ap.add_argument(legacy, action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
+    a.retry = 1 if a.retry is None else a.retry
     if a.check_java or a.shutdown_boost or a.clean_java:
         print("[reset] no Java / IPECMDBoost is used any more: nothing to do")
         return 0
@@ -157,14 +185,24 @@ def reset_main(argv):
     if not a.serial:
         ap.error("--serial is required")
     if a.dry_run:
-        print(f"[reset] dry run: would pulse MCLR on {a.serial}")
+        print(f"[reset] dry run: would reset {a.serial}" + (f" (checking device {a.device})" if a.device else ""))
         return 0
     from . import ops
 
     def body():
         with ops.open_tool(a.serial) as pk:
-            pk.fw_info()
-            ops.pulse_reset(pk)
+            if a.device:
+                # Checking the device needs the Device ID, i.e. an ICSP entry (which resets and, on
+                # leaving, releases the target): the same reset, plus the check the old exe made.
+                t = ops.Target(pk, release=True)
+                with t:
+                    _check_device(t, a)
+                if t.leave_error:
+                    print(f"[reset] {t.leave_error}", flush=True)
+                    return LEAVE_FAILED
+            else:
+                pk.fw_info()
+                ops.pulse_reset(pk)
         return 0
 
     return _run("reset", a, body)
@@ -174,6 +212,7 @@ def udid_main(argv):
     ap = argparse.ArgumentParser(prog="read_udid_pkob4")
     _common(ap)
     a = ap.parse_args(argv)
+    a.retry = 1 if a.retry is None else a.retry
     if a.list:
         return _list()
     if not a.serial:
@@ -185,13 +224,18 @@ def udid_main(argv):
     out = {}
 
     def body():
-        with ops.open_tool(a.serial) as pk, ops.Target(pk) as t:
-            _check_device(t, a)
-            out["w"], out["name"], out["devid"] = t.udid(), t.name, t.devid
+        with ops.open_tool(a.serial) as pk:
+            t = ops.Target(pk)
+            with t:
+                _check_device(t, a)
+                out["w"], out["name"], out["devid"] = t.udid(), t.name, t.devid
+            if t.leave_error:  # UDID read, but the target is stuck in reset
+                print(f"PKOB4 UDID read OK but {t.leave_error}", file=sys.stderr)
+                return LEAVE_FAILED
         return 0
 
-    rc = _run("udid", a, body) if a.verbose else _quiet(body)
-    if rc == 0:
+    rc = _run("udid", a, body) if a.verbose else _quiet(body, a)
+    if rc in (0, LEAVE_FAILED) and out:
         w = out["w"]
         for i, x in enumerate(w, 1):
             print(f"UDID{i}={x:08X}")
@@ -201,15 +245,24 @@ def udid_main(argv):
     return rc
 
 
-def _quiet(body):
-    try:
-        return body()
-    except (LookupError, FileNotFoundError) as e:
-        print(f"PKOB4 UDID read failed: {e}", file=sys.stderr)
-        return NOT_FOUND
-    except Exception as e:  # noqa: BLE001
-        print(f"PKOB4 UDID read failed: {type(e).__name__}: {e}", file=sys.stderr)
-        return FAILED
+def _quiet(body, a):
+    """Same attempt/retry policy as _run, without the progress lines (the old udid tool was quiet)."""
+    from .gen4 import ReleaseError
+    rc = FAILED
+    for attempt in range(1, a.retry + 2):
+        try:
+            return body()
+        except (LookupError, FileNotFoundError) as e:
+            print(f"PKOB4 UDID read failed: {e}", file=sys.stderr)
+            return NOT_FOUND
+        except ReleaseError as e:
+            print(f"PKOB4 UDID read failed: {e}", file=sys.stderr)
+            return LEAVE_FAILED
+        except Exception as e:  # noqa: BLE001
+            print(f"PKOB4 UDID read failed{' (retrying)' if attempt <= a.retry else ''}: "
+                  f"{type(e).__name__}: {e}", file=sys.stderr)
+            rc = FAILED
+    return rc
 
 
 def main(argv=None):
