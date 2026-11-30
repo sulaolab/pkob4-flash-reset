@@ -14,6 +14,7 @@ MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "pkob4tool")
 FAMILY = "dsPIC33AK"          # processor prefix whose scripts we extract
 REF_PROCESSOR = "dsPIC33AK512MPS512"
+DEVICES_SCHEMA = 2            # 1 = Code+Reset sectors only (no VectorSector); see load_devices()
 NEEDED = ("SetSpeedFromDevice", "EnterTMOD_LV", "ExitTMOD", "GetDeviceID", "ReadProgmem",
           "EraseChip", "EraseProgmemRange", "WriteProgmem", "WriteProgmemWords")
 
@@ -86,7 +87,12 @@ def _extract(src):
 
 
 def load_devices():
-    """{devid: {name, code: [(lo, hi)], config: [(lo, hi)]}} from the newest dsPIC33AK DFPs."""
+    """{devid: {name, code: [(lo, hi)], config: [(lo, hi)]}} from the newest dsPIC33AK DFPs.
+
+    `code` is all of program memory: CodeSector + ResetSector + VectorSector. The vector sector
+    (0x800004-0x801000, the interrupt vector table) sits between the 4-byte reset sector and the code
+    sector and holds real image data; leaving it out would make every genuine HEX look out of range.
+    """
     os.makedirs(CACHE, exist_ok=True)
     dfps = {}
     for root in (USER_PACKS, *glob.glob(MPLAB_PACKS)):
@@ -95,7 +101,9 @@ def load_devices():
             if fam not in dfps or _ver(d + os.sep) > _ver(dfps[fam] + os.sep):
                 dfps[fam] = d
     key = "_".join(f"{f}-{os.path.basename(p)}" for f, p in sorted(dfps.items()))
-    cache = os.path.join(CACHE, f"devices_{key}.json")
+    # The schema version is part of the name so a cache written by an older layout (no VectorSector) is
+    # never read back: bump it whenever what is extracted below changes.
+    cache = os.path.join(CACHE, f"devices_v{DEVICES_SCHEMA}_{key}.json")
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as fh:
             return {int(k): v for k, v in json.load(fh).items()}
@@ -113,7 +121,7 @@ def load_devices():
                                           re.findall(r"<edc:%s [^>]*?%s" % (tagname, attr), t)})
             out[int(m.group(1), 16) & 0xFFFF] = {
                 "name": name.group(1) if name else os.path.splitext(os.path.basename(pic))[0],
-                "code": rng("CodeSector") + rng("ResetSector"),
+                "code": rng("CodeSector") + rng("ResetSector") + rng("VectorSector"),
                 "config": rng("ConfigFuseSector"),
                 "dfp": d,
             }

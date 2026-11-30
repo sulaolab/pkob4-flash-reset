@@ -26,27 +26,34 @@ Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device 
 | exit | meaning |
 |---|---|
 | 0 | ok |
-| 1 | invalid arguments (incl. `--probe` without `--serial`) |
+| 1 | invalid arguments (incl. `--probe` without `--serial`, and a negative or non-numeric `--retry`) |
 | 2 | not found: PKOB4 serial, HEX file, MPLAB packs (scripts.xml / DFP), Python package |
-| 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, erase/verify failure, script error, every probe failed |
+| 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, HEX outside the chip's memory map, erase/verify failure, script error, every probe failed |
 | 5 | unexpected exception |
-| 6 | the operation succeeded but the target could not be left running (ExitTMOD / MCLR release failed). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed |
+| 6 | the operation succeeded but the target could not be left running (ExitTMOD / MCLR release failed). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed. For `--probe`, one board that could not be released gives exit 6 even if the others read fine |
 
 Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after ICSP entry always leaves
 ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
+This includes a lost `EnterTMOD_LV` reply: the target may already be in ICSP, so `ExitTMOD` + MCLR release are
+still attempted.
 `--device` is checked by `flash_pkob4`, `read_udid_pkob4` and `reset_pkob4`; for reset it costs an ICSP entry
 (which resets and releases the target anyway) instead of a plain MCLR pulse.
 
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
-- `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo;
-  add `--check` to prove a vendored copy equals the source of truth.
+- `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo
+  and makes sure its `.gitattributes` keeps the shims LF (creates it, or appends the missing rules to an
+  existing one); add `--check` to prove a vendored copy equals the source of truth, including those rules.
 
 ## Behaviour
 - Every operation that touches the target **resets it** (ICSP entry holds MCLR).
 - `flash` default = chip erase + program memory + configuration words + full verify (what `mdb program` did);
   the target is left **held in reset** unless `--reset-after-flash`. `--fast` erases only the pages the HEX touches
   and refuses if the configuration words on the chip differ from the HEX.
+- Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
+  (reset + vector + code sectors, or one configuration sector). A HEX with an address outside it (address 0,
+  the OTP/unique-ID zones, a gap between sectors) is refused with exit 3 and nothing is erased or written.
+  The device list is cached per DFP version and cache-layout version (`devices_v<N>_...json`).
 - No power command is ever sent (Curiosity boards are self-powered; target Vdd must read >= 2.7 V).
 - Stale replies are drained on open and close (a left-over zero-length packet makes a later mdb/ipecmd fail).
 - Measured on dsPIC33AK512MPS512 (2026-11-30): UDID 1.3 s, reset 0.9 s, flash 11.7 s (chip erase) / 7.7 s (`--fast`),

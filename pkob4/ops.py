@@ -32,9 +32,14 @@ class Target:
         if self.vdd < self.min_vdd:
             raise Gen4Error(f"target Vdd {self.vdd} mV < {self.min_vdd} mV -- not entering ICSP")
         self.pk.script("SetSpeedFromDevice", self.scr["SetSpeedFromDevice"])
-        self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
+        # From the moment EnterTMOD_LV is SENT the target may be in ICSP (MCLR low), even if the USB
+        # reply is lost or times out: the PKOB4 executes the script regardless. So the "must leave"
+        # state starts before the send, not after a good reply, and every failure from here on
+        # (including EnterTMOD_LV's own) tries ExitTMOD + MCLR release. If the script never reached
+        # the target, those two are harmless no-ops.
         self.in_tmod = True
         try:
+            self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
             rx = self.pk.script("GetDeviceID", self.scr["GetDeviceID"])
             self.devid = struct.unpack_from("<I", rx, 24)[0] & 0xFFFF
             self.device = packs.load_devices().get(self.devid)
@@ -94,6 +99,37 @@ class Target:
         flash = (min(lo for lo, _ in code) & ~(PAGE - 1), max(hi for _, hi in code))
         return flash, self.device["config"]
 
+    def classify(self, h):
+        """Split the HEX into (program segments, config segments), refusing anything the DFP does not
+        declare as memory. Runs BEFORE any erase: a HEX with a wrong address must never cost the chip
+        its contents (full flash erases the whole chip first, and the stray write/verify only fails
+        afterwards).
+
+        Every segment must lie completely inside ONE merged code run (Reset + Vector + Code sectors:
+        0x800000-0x800004, 0x800004-0x801000, 0x801000-end -- a real image is one contiguous segment
+        across all three) or ONE merged config run. The test is on the HEX's own data bytes: the
+        page/row rounding done later for erase/write is padding and is not checked. Anything the DFP
+        does not declare as program or config memory (below 0x7F3000, the OTP/unique-ID/test zones,
+        gaps between config pieces, the hole before PART2) is refused. PART2 (dual-partition) code is
+        whatever the DFP declares.
+        """
+        self.regions()  # raises when the DevID is not in the installed DFPs (memory map unknown)
+        code, cfg = _merge(self.device["code"]), _merge(self.device["config"])
+        inside = lambda runs, s, e: any(lo <= s and e <= hi for lo, hi in runs)
+        prog, conf, stray = [], [], []
+        for s, e in h.segments():
+            if inside(code, s, e):
+                prog.append((s, e))
+            elif inside(cfg, s, e):
+                conf.append((s, e))
+            else:
+                stray.append((s, e))
+        if stray:
+            shown = ", ".join(f"0x{s:06X}-0x{e - 1:06X}" for s, e in stray[:3])
+            raise Gen4Error(f"HEX has {len(stray)} segment(s) outside {self.name}'s program/config memory "
+                            f"({shown}{' ...' if len(stray) > 3 else ''}): nothing was erased or written")
+        return prog, conf
+
     def backup(self, path):
         flash, config = self.regions()
         ih, n = IntelHex(), 0
@@ -119,14 +155,11 @@ class Target:
         """full=True: EraseChip, program memory, config words, verify (what MPLAB `program` does).
         full=False: erase only the pages the HEX's program data touches; config must already match."""
         _, config = self.regions()
-        is_cfg = lambda a: any(lo <= a < hi for lo, hi in config)
-        prog_segs, cfg_quads = [], {}
-        for s, e in h.segments():
-            if is_cfg(s):
-                for q in range(s & ~(QW - 1), e, QW):
-                    cfg_quads[q] = bytes(h.tobinarray(start=q, end=q + QW - 1))
-            else:
-                prog_segs.append((s, e))
+        prog_segs, cfg_segs = self.classify(h)  # validated before the first erase
+        cfg_quads = {}
+        for s, e in cfg_segs:
+            for q in range(s & ~(QW - 1), e, QW):
+                cfg_quads[q] = bytes(h.tobinarray(start=q, end=q + QW - 1))
         pages = sorted({p for s, e in prog_segs for p in range(s & ~(PAGE - 1), e, PAGE)})
         t = time.perf_counter()
         if full:
@@ -161,6 +194,18 @@ class Target:
         if bad:
             x, want, got = bad[0]
             raise Gen4Error(f"verify failed: {len(bad)} bytes differ, first 0x{x:06X} hex {want:02X} target {got:02X}")
+
+
+def _merge(ranges):
+    """Union of half-open (lo, hi) ranges; overlapping or touching ranges become one run
+    (the AK1024 DFPs declare overlapping code sectors, and config sectors come in adjacent pieces)."""
+    out = []
+    for lo, hi in sorted(map(tuple, ranges)):
+        if out and lo <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], hi)
+        else:
+            out.append([lo, hi])
+    return [tuple(r) for r in out]
 
 
 def _runs(pages):

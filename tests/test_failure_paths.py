@@ -23,6 +23,15 @@ NAMES = ("SetSpeedFromDevice", "EnterTMOD_LV", "ExitTMOD", "GetDeviceID", "ReadP
          "EraseChip", "EraseProgmemRange", "WriteProgmem", "WriteProgmemWords")
 SCR = {k: k.encode() for k in NAMES}
 DEV = {0xA77C: {"name": "DSPIC33AK512MPS512", "code": [(0x800000, 0x880000)], "config": [(0x7F3000, 0x7F3800)]}}
+# Same shape as the real DFP data (checked against the installed dsPIC33AK DFPs): a 4-byte reset sector,
+# the 0x800004-0x801000 VECTOR sector (real image data lives there), code from 0x801000, overlapping code
+# sectors on the AK1024 parts, config in adjacent pieces with gaps, and PART2 code at 0xC0xxxx.
+REAL = {0xA77C: {"name": "DSPIC33AK512MPS512",
+                 "code": [(0x801000, 0x880000), (0x801000, 0x900000), (0xC01000, 0xC80000),
+                          (0x800000, 0x800004), (0xC00000, 0xC00004),
+                          (0x800004, 0x801000), (0xC00004, 0xC01000)],
+                 "config": [(0x7F3000, 0x7F3800), (0x7F3800, 0x7F4000), (0x7F4000, 0x7F40D0),
+                            (0x7F40D0, 0x7F40D4), (0x7F4800, 0x7F48D0)]}}
 
 
 class FakePk:
@@ -51,10 +60,18 @@ class FakePk:
             return b"\0" * 24 + struct.pack("<I", self.devid)
         return b"\0" * 64
 
+    # data-session scripts are recorded too, so a test can prove nothing was erased or written
+    def upload(self, what, scr, params, n):
+        self.calls.append(what)
+        return b"\xFF" * n
 
-def patched(identical=("dsPIC33AK512MPS512",)):
+    def download(self, what, scr, params, data):
+        self.calls.append(what)
+
+
+def patched(identical=("dsPIC33AK512MPS512",), dev=DEV):
     return [mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, list(identical), "fake")),
-            mock.patch.object(ops.packs, "load_devices", return_value=DEV)]
+            mock.patch.object(ops.packs, "load_devices", return_value=dev)]
 
 
 class Base(unittest.TestCase):
@@ -108,6 +125,97 @@ class TargetEntry(Base):
         with ops.Target(pk, release=False):
             pass
         self.assertEqual(pk.calls[-1], "ExitTMOD")
+
+    def test_lost_enter_tmod_reply_still_leaves_icsp(self):  # review round 2, P1-1
+        # The PKOB4 may have executed EnterTMOD_LV (MCLR low) although the USB reply never arrived.
+        pk = FakePk(fail={"EnterTMOD_LV": usb.core.USBTimeoutError("no reply")})
+        t = ops.Target(pk)
+        with self.assertRaises(usb.core.USBTimeoutError):
+            t.__enter__()
+        self.assertEqual(pk.calls[-3:], ["EnterTMOD_LV", "ExitTMOD", "ReleaseMCLR"])
+        self.assertFalse(t.in_tmod)
+
+    def test_lost_enter_tmod_reply_with_dead_usb_keeps_the_original_error(self):
+        pk = FakePk(fail={"EnterTMOD_LV": usb.core.USBTimeoutError("no reply"),
+                          "ExitTMOD": usb.core.USBError("gone"), "ReleaseMCLR": usb.core.USBError("gone")})
+        t = ops.Target(pk)
+        with self.assertRaises(usb.core.USBTimeoutError):  # not masked by the failed cleanup
+            t.__enter__()
+        self.assertEqual(pk.calls[-3:], ["EnterTMOD_LV", "ExitTMOD", "ReleaseMCLR"])  # both still tried
+        self.assertIsInstance(t.leave_error, ReleaseError)
+
+    def test_failure_before_enter_tmod_does_not_touch_icsp(self):
+        pk = FakePk(fail={"SetSpeedFromDevice": Gen4Error("boom")})
+        with self.assertRaises(Gen4Error):
+            ops.Target(pk).__enter__()
+        self.assertNotIn("ExitTMOD", pk.calls)
+        self.assertNotIn("ReleaseMCLR", pk.calls)
+
+
+class ImageValidation(unittest.TestCase):
+    """review round 2, P1-3: a HEX outside the DFP memory map must be refused BEFORE any erase."""
+
+    def setUp(self):
+        for p in patched(dev=REAL):
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def hexof(*segs):
+        h = IntelHex()
+        for addr, n in segs:
+            h.puts(addr, b"\x5A" * n)
+        return h
+
+    def entered(self):
+        pk = FakePk()
+        t = ops.Target(pk)
+        t.__enter__()
+        return pk, t
+
+    def test_real_layout_is_accepted_and_split_into_program_and_config(self):
+        _, t = self.entered()
+        prog, conf = t.classify(self.hexof(
+            (0x800000, 0x6300),       # what a real image looks like: ONE segment over reset+vector+code
+            (0x87FFF0, 0x10),         # ends exactly at a sector end
+            (0x8FFFF0, 0x10),         # only inside the second (overlapping) AK1024-style sector
+            (0xC00000, 0x1100),       # PART2: reset + vector + code, whatever the DFP declares
+            (0x7F40CC, 8),            # spans two ADJACENT config pieces (0x7F40D0 boundary)
+            (0x7F3000, 0x10)))
+        self.assertEqual(prog, [(0x800000, 0x806300), (0x87FFF0, 0x880000), (0x8FFFF0, 0x900000),
+                                (0xC00000, 0xC01100)])
+        self.assertEqual(conf, [(0x7F3000, 0x7F3010), (0x7F40CC, 0x7F40D4)])
+
+    def test_each_kind_of_stray_address_is_refused(self):
+        _, t = self.entered()
+        for what, seg in (("address 0", (0x000000, 4)),
+                          ("below the config area", (0x7F2BE0, 16)),     # the UDID / OTP zone
+                          ("straddles the code end", (0x8FFFFC, 8)),
+                          ("between code and PART2", (0xA00000, 4)),
+                          ("config gap", (0x7F40D4, 4)),
+                          ("straddles the config end", (0x7F48CC, 8)),
+                          ("beyond everything", (0xFFFFF0, 4))):
+            with self.subTest(what):
+                with self.assertRaisesRegex(Gen4Error, "nothing was erased or written"):
+                    t.classify(self.hexof(seg))
+
+    def test_bad_image_never_erases_or_writes_full_or_fast(self):
+        for full in (True, False):
+            for segs in (((0x000000, 0x1000),),                      # the reviewer's reproduction
+                         ((0x801000, 0x100), (0x000000, 4))):         # one bad segment among good ones
+                with self.subTest(full=full, segs=segs):
+                    pk, t = self.entered()
+                    before = len(pk.calls)
+                    with self.assertRaisesRegex(Gen4Error, "outside"):
+                        t.program(self.hexof(*segs), full=full, log=lambda s: None)
+                    self.assertEqual(pk.calls[before:], [])  # no ReadProgmem, no Erase*, no Write*
+
+    def test_unknown_device_cannot_classify(self):
+        pk = FakePk(devid=0x1234)
+        t = ops.Target(pk)
+        t.__enter__()
+        with self.assertRaisesRegex(Gen4Error, "not in the installed DFPs"):
+            t.classify(self.hexof((0x801000, 4)))
 
 
 class DataSession(unittest.TestCase):
@@ -188,6 +296,49 @@ class ExitCodes(Base):
             self.assertEqual(rc, 0)
             self.assertIn("probe failed", out)
             self.assertIn("dsPIC33AK512MPS512   Device Id 0xa77c", out)  # name normalised to the scripts' spelling
+
+    def probe(self, pks, argv_serial):
+        with mock.patch("pkob4.gen4.list_serials", return_value=list(pks)):
+            with mock.patch.object(ops, "open_tool", side_effect=lambda s: pks[s]):
+                return self.run_cli(cli.reset_main, ["--list", "--probe", "--serial", argv_serial])
+
+    def test_probe_release_failure_is_6(self):  # review round 2, P1-2
+        rc, out, _ = self.probe({"A": FakePk(fail={"ReleaseMCLR": usb.core.USBError("gone")})}, "A")
+        self.assertEqual(rc, 6)
+        self.assertIn("stuck in reset", out)
+
+    def test_probe_one_stuck_board_outranks_the_ones_that_read_fine(self):
+        pks = {"A": FakePk(), "B": FakePk(fail={"ReleaseMCLR": usb.core.USBError("gone")}), "C": FakePk()}
+        rc, out, _ = self.probe(pks, "A,B,C")
+        self.assertEqual(rc, 6)
+        self.assertEqual(out.count("Device Id 0xa77c"), 3)  # all three were still probed and reported
+
+    def test_probe_clean_release_is_still_0(self):
+        self.assertEqual(self.probe({"A": FakePk()}, "A")[0], 0)
+
+    def test_negative_or_non_numeric_retry_is_1_for_every_tool(self):  # review round 2, P2-4
+        hexf = self.tmp_hex()
+        opened = []
+        with mock.patch.object(ops, "open_tool", side_effect=lambda s: opened.append(s)):
+            for tool, extra in (("reset", []), ("udid", []), ("flash", ["--hex", hexf])):
+                for bad in ("-1", "-5", "abc", "1.5"):
+                    with self.subTest(tool=tool, retry=bad):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main([tool, "--serial", "S", "--retry", bad, *extra])
+                        self.assertEqual(rc, 1)
+                        self.assertIn("--retry", err.getvalue())
+        self.assertEqual(opened, [])  # rejected during argument parsing: no PKOB4 was touched
+
+    def test_retry_zero_is_valid_and_runs_once(self):
+        opened = []
+
+        def opener(s):
+            opened.append(s)
+            raise Gen4Error("transient")
+        with mock.patch.object(ops, "open_tool", side_effect=opener):
+            rc = self.run_cli(cli.reset_main, ["--serial", "S", "--retry", "0"])[0]
+        self.assertEqual((rc, len(opened)), (3, 1))
 
     def test_missing_hex_is_2(self):  # review P2-3 (old exit 2)
         self.assertEqual(self.run_cli(cli.flash_main, ["--serial", "S", "--hex", "/no/such.hex"])[0], 2)

@@ -14,7 +14,9 @@ exit codes (same meaning as the old exes)
     all probes failed)
   5 unexpected exception
   6 the operation itself succeeded but the target could not be left running: ExitTMOD or the MCLR
-    release failed (flash --reset-after-flash, reset, UDID read). Not retried; replug / power-cycle.
+    release failed (flash --reset-after-flash, reset, UDID read, or any board of a --probe). Not
+    retried; replug / power-cycle. For --probe it outranks 0 and 3: one stuck board is reported even
+    if the others read fine.
 default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
@@ -39,11 +41,23 @@ def _norm(tok):
     return tok.lower().replace("dspic", "") if tok else None
 
 
+def _retries(text):
+    """argparse type for --retry: an integer >= 0 (the old exes rejected a negative count as exit 1;
+    a negative value here would otherwise skip every attempt and report a bogus operation failure)."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = -1
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be an integer >= 0")
+    return n
+
+
 def _common(ap):
     ap.add_argument("--serial")
     ap.add_argument("--device", help="optional check only: the device is identified from its Device ID")
     ap.add_argument("--list", action="store_true", help="list connected PKOB4 serials (no target contact)")
-    ap.add_argument("--retry", type=int, default=None, help="retries after attempt 1 (flash 0, reset/udid 1)")
+    ap.add_argument("--retry", type=_retries, default=None, help="retries after attempt 1 (flash 0, reset/udid 1)")
     ap.add_argument("--verbose", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     for legacy in ("--timeout", "--warm-timeout", "--cold-timeout", "--reset-device"):
@@ -78,18 +92,23 @@ def _list(probe=False, only=None, probe_all=False):
               "(or pass --probe-all if you are sure no board is in use)", file=sys.stderr)
         return USAGE_ERR
     print(f"Probing PKOB4: {len(sns)}  (by Device ID -- this resets each probed board)")
-    ok = 0
+    ok = stuck = 0
     for s in sns:
         try:
             with ops.open_tool(s) as pk:
                 t = ops.Target(pk)
                 with t:
                     print(f"  {s}   {t.name}   Device Id 0x{t.devid:04x}")
-                    ok += 1
-                if t.leave_error:
+                if t.leave_error:  # known only once the `with` has left ICSP
                     print(f"  {s}   <probe read OK but {t.leave_error}>")
+                    stuck += 1
+                else:
+                    ok += 1
         except Exception as e:  # keep probing the others
             print(f"  {s}   <probe failed: {e}>")
+    # A board left held in reset is the worst outcome of a probe, so it outranks "some probes read OK".
+    if stuck:
+        return LEAVE_FAILED
     return 0 if ok else FAILED
 
 
