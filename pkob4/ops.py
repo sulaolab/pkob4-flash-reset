@@ -180,6 +180,11 @@ class Target:
         t = time.perf_counter()
         if full:
             self.pk.script("EraseChip", self.scr["EraseChip"])
+            # EraseChip leaves some config pages unwritable although they read back blank (AK128:
+            # 0x7F4000 / 0x7F4800 quad-words silently stay 0xFF). Erasing them page-wise makes them take
+            # writes; MPLAB's own Program ends up with the same result.
+            for p in sorted({q for s, e in cfg_segs for q in range(s & ~(PAGE - 1), e, PAGE)}):
+                self.pk.script("EraseProgmemRange", self.scr["EraseProgmemRange"], struct.pack("<II", p, PAGE))
             check = [(lo, hi) for lo, hi in config] + [(p, p + PAGE) for p in pages]
         else:
             diff = [q for q, d in cfg_quads.items() if self.read(q, QW) != d]
