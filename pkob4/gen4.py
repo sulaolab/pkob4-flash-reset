@@ -23,6 +23,10 @@ TIMEOUT_MS = 5000
 OP_GET_VDD = bytes([0x47])    # internal Vdd @24, target Vdd @28 [mV]
 OP_MCLR_HIGH = bytes([0xB0])  # release from reset
 OP_MCLR_LOW = bytes([0xB1])   # hold in reset
+TOOL_SETUP = (("SetupUnknown39", bytes([0x39, 0x00])),             # as MDB; meaning unknown
+              ("SelectPowerSource", bytes([0x46, 0, 0, 0, 0])),    # 0 = the target powers itself
+              ("ShutDownToolPower", bytes([0x44])),                # the tool supplies no power
+              ("SetRelay", bytes([0xEF, 0x00])))                   # 0 as MDB sends (EF 01 did not help on a fresh plug)
 
 
 class Gen4Error(RuntimeError):
@@ -68,6 +72,7 @@ class Pkob4:
             raise LookupError(f"PKOB4 {self.serial} not found")
         usb.util.claim_interface(self.dev, 0)
         self.drain()
+        self.tool_setup()
         return self
 
     def __exit__(self, *exc):
@@ -101,6 +106,17 @@ class Pkob4:
         return n
 
     # -- protocol -------------------------------------------------------------------------------
+    def tool_setup(self):
+        """The tool set-up MDB sends at every connection before touching the target (captured from MDB
+        v6.35 for dsPIC33CK1024MP710 and dsPIC33AK1024MPS614: identical). Without it a PKOB4 that was just
+        plugged in reads the target as all 0 and its MCLR pulses do not reach the target, until some
+        MDB session has sent it once (the state survives until the PKOB4 loses power). On a freshly
+        plugged PKOB4 the first four were enough (bisected on ck-ev97, 12-02); 0x44 does not cut the
+        Curiosity target supply (the board powers itself; Vdd stayed 3300 mV)."""
+        for what, scr in TOOL_SETUP:
+            self.script(what, scr)
+
+    # -- protocol (target) ------------------------------------------------------------------------
     def fw_info(self):
         self._w(EP_CMD_OUT, bytes([0xE1]))
         rx = self._r(EP_RSP_IN)
