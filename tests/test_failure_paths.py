@@ -421,6 +421,28 @@ class ExitCodes(Base):
                         self.assertIn(bad, err.getvalue())
         self.assertEqual(opened, [])
 
+    def test_abbreviated_option_is_1_and_touches_nothing(self):
+        # argparse expands an unambiguous prefix by default (--verb -> --verbose). allow_abbrev=False
+        # turns that off, so only an option spelt out in full is accepted.
+        hexf = self.tmp_hex()
+        opened = []
+        cases = (("reset", [], ("--verb", "--dry", "--ser")),
+                 ("udid", [], ("--verb", "--dev", "--ser")),
+                 ("flash", ["--hex", hexf], ("--verb", "--fas", "--reset-after", "--backup")))
+        with mock.patch.object(ops, "open_tool", side_effect=lambda s: opened.append(s)):
+            for tool, extra, abbrevs in cases:
+                for bad in abbrevs:
+                    with self.subTest(tool=tool, option=bad):
+                        argv = [tool, "--serial", "S", *extra, bad]
+                        if bad in ("--ser", "--dev", "--backup"):
+                            argv.append("X")  # these take a value; give one so only the spelling is wrong
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main(argv)
+                        self.assertEqual(rc, 1)
+                        self.assertIn(bad, err.getvalue())
+        self.assertEqual(opened, [])
+
     def test_retry_zero_is_valid_and_runs_once(self):
         opened = []
 
