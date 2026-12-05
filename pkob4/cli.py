@@ -3,8 +3,10 @@
   flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before OUT]
   reset_pkob4      --serial SN | --list [--probe --serial SN[,SN] | --probe-all]   (--device accepted, not checked)
   read_udid_pkob4  --serial SN [--device D]
-Accepted for compatibility and ignored (no Java any more): --timeout --warm-timeout --cold-timeout
---reset-device --check-java --shutdown-boost --clean-java.
+Accepted for compatibility and ignored: --timeout --warm-timeout --cold-timeout --reset-device.
+Any other option -- including the removed Java ones (--check-java --shutdown-boost --clean-java) -- is an
+error (exit 1) and nothing is done. So is an abbreviation of a real option (--verb, --fas): every
+option must be spelt out, so that no shortened or mistyped word is quietly read as a different option.
 
 exit codes (same meaning as the old exes)
   0 ok
@@ -157,7 +159,7 @@ def _check_device(t, a):
 
 
 def flash_main(argv):
-    ap = argparse.ArgumentParser(prog="flash_pkob4")
+    ap = argparse.ArgumentParser(prog="flash_pkob4", allow_abbrev=False)
     _common(ap)
     ap.add_argument("--hex")
     ap.add_argument("--reset-after-flash", action="store_true",
@@ -206,18 +208,13 @@ def flash_main(argv):
 
 
 def reset_main(argv):
-    ap = argparse.ArgumentParser(prog="reset_pkob4")
+    ap = argparse.ArgumentParser(prog="reset_pkob4", allow_abbrev=False)
     _common(ap)
     ap.add_argument("--probe", action="store_true",
                     help="with --list --serial SN[,SN]: identify those boards by Device ID (RESETS them)")
     ap.add_argument("--probe-all", action="store_true", help="with --list --probe: every connected board")
-    for legacy in ("--check-java", "--shutdown-boost", "--clean-java"):
-        ap.add_argument(legacy, action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     a.retry = 1 if a.retry is None else a.retry
-    if a.check_java or a.shutdown_boost or a.clean_java:
-        print("[reset] no Java / IPECMDBoost is used any more: nothing to do")
-        return 0
     if a.list:
         return _list(a.probe, a.serial, a.probe_all)
     if not a.serial:
@@ -242,7 +239,7 @@ def reset_main(argv):
 
 
 def udid_main(argv):
-    ap = argparse.ArgumentParser(prog="read_udid_pkob4")
+    ap = argparse.ArgumentParser(prog="read_udid_pkob4", allow_abbrev=False)
     _common(ap)
     a = ap.parse_args(argv)
     a.retry = 1 if a.retry is None else a.retry
