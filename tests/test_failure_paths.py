@@ -405,6 +405,22 @@ class ExitCodes(Base):
                         self.assertIn("--retry", err.getvalue())
         self.assertEqual(opened, [])  # rejected during argument parsing: no PKOB4 was touched
 
+    def test_removed_or_unknown_option_is_1_and_touches_nothing(self):
+        # The Java options were accepted as no-ops until 2026-12-05. They are gone now, and an old
+        # caller that still passes one must fail loudly, not reset or flash a board without asking.
+        hexf = self.tmp_hex()
+        opened = []
+        with mock.patch.object(ops, "open_tool", side_effect=lambda s: opened.append(s)):
+            for tool, extra in (("reset", []), ("udid", []), ("flash", ["--hex", hexf])):
+                for bad in ("--clean-java", "--check-java", "--shutdown-boost", "--no-such-option"):
+                    with self.subTest(tool=tool, option=bad):
+                        out, err = io.StringIO(), io.StringIO()
+                        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                            rc = cli.main([tool, "--serial", "S", bad, *extra])
+                        self.assertEqual(rc, 1)
+                        self.assertIn(bad, err.getvalue())
+        self.assertEqual(opened, [])
+
     def test_retry_zero_is_valid_and_runs_once(self):
         opened = []
 

@@ -27,7 +27,8 @@ build output -> flash -> reset by PKOB4 serial.
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
 `--device` is optional everywhere: the chip is always identified from its Device ID (see "Device type" below).
-Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device --check-java --shutdown-boost --clean-java`.
+Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device`.
+Any other option is refused (exit 1, nothing is done) -- including the removed Java options `--check-java --shutdown-boost --clean-java`, so an old caller fails loudly instead of resetting a board.
 
 | exit | meaning |
 |---|---|
