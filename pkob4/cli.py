@@ -21,6 +21,8 @@ exit codes (same meaning as the old exes)
     succeeded or while an error was being handled (the message then quotes that original error).
     Not retried; replug / power-cycle. For --probe it outranks 0 and 3: one stuck board is
     reported even if the others read fine.
+  7 flash --debug only: programmed and verified, but the debug attach / run after it failed. Not retried
+    (the flash is fine; run `dbg attach` / `dbg run`, or program a normal image). New with --debug.
 default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
@@ -30,7 +32,7 @@ import struct
 import sys
 import time
 
-USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED = 1, 2, 3, 5, 6
+USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED, DEBUG_FAILED = 1, 2, 3, 5, 6, 7
 
 
 def _deps():
@@ -142,7 +144,7 @@ def _run(tag, a, body):
         except Exception as e:  # noqa: BLE001 -- Gen4Error, USBError, RuntimeError(device mismatch)...
             print(f"[{tag}] failed: {type(e).__name__}: {e}", flush=True)
             rc = FAILED
-        if rc in (0, LEAVE_FAILED):
+        if rc in (0, LEAVE_FAILED, DEBUG_FAILED):  # DEBUG_FAILED: flashed fine, so never program it again
             break
     verdict = "succeeded" if rc == 0 else "FAILED"
     print(f"[{tag}] done: {tag} {verdict} in {time.perf_counter() - t0:.1f}s  serial={a.serial}  exit={rc}", flush=True)
@@ -202,13 +204,19 @@ def flash_main(argv):
         nonlocal h
         with ops.open_tool(a.serial) as pk:
             t = ops.Target(pk, release=a.reset_after_flash)
+            d = None
             with t:
-                try:
-                    how = _check_device(t, a)  # mismatch -> refuse BEFORE the chip is touched
+                try:  # every refusal here comes BEFORE any flash erase or write
+                    how = _check_device(t, a)
                     if a.debug:
+                        from . import dbg
+                        # Everything the debug session will need that can be known now (debug scripts, device
+                        # support, freeze list, FICD, DE file): an attach failure after a chip erase is the worst case.
+                        d = dbg.Debugger(pk, log=lambda s: print(f"[flash] {s}", flush=True))
+                        d.ready(t)
                         h = _debug_image(h, t)
-                except RuntimeError:
-                    t.release = True  # nothing was touched: let the image that was running run again
+                except BaseException:
+                    t.release = True  # nothing was erased or written: let the image that was running run again
                     raise
                 print(f"[flash] target {t.name} (Device Id 0x{t.devid:04X}, Vdd {t.vdd} mV; {how})", flush=True)
                 if a.backup_before:
@@ -217,12 +225,22 @@ def flash_main(argv):
             if t.leave_error:  # programmed and verified, but the target is not running
                 print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)
                 return LEAVE_FAILED
-            if a.debug:
+            if d:
                 # Without this the board would look dead: a BKBUG=0 image waits at its reset vector.
-                from . import dbg
-                d = dbg.Debugger(pk, log=lambda s: print(f"[flash] {s}", flush=True))
-                ver = d.attach(os.path.dirname(os.path.abspath(a.hex)))
-                d.run()
+                # The flash is done and verified, so a failure here is reported as its own exit code and the
+                # attempt loop does not program the chip again.
+                from .gen4 import ReleaseError
+                try:
+                    ver = d.attach(os.path.dirname(os.path.abspath(a.hex)))
+                    d.run()
+                except ReleaseError as e:
+                    print(f"[flash] programmed and verified, but debug attach failed and {e}", flush=True)
+                    return LEAVE_FAILED
+                except Exception as e:  # noqa: BLE001
+                    print(f"[flash] programmed and verified (BKBUG=0), but debug attach/run failed: "
+                          f"{type(e).__name__}: {e}. Not retried: the flash is fine, run `dbg attach` / `dbg run`, "
+                          "or program a normal image to run standalone", flush=True)
+                    return DEBUG_FAILED
                 print(f"[flash] debug: attached (DE {ver:06X}) and running. `dbg` works now; a reset stops the "
                       "image at its reset vector, program a normal image to run standalone", flush=True)
         return 0

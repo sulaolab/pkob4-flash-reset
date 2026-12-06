@@ -78,6 +78,10 @@ class NotAttached(Gen4Error):
     """A DE command was refused: the target is not in debug mode (run `dbg attach` first)."""
 
 
+class UnexpectedHalt(Gen4Error):
+    """`until` saw the target halted at a PC that is none of its breakpoints."""
+
+
 # -- installed-pack data ------------------------------------------------------------------------
 def load_scripts():
     """({function: bytes} of the reference processor, [processors whose debug scripts are identical])."""
@@ -255,6 +259,18 @@ class Debugger:
             raise Gen4Error(f"{what}: the target is running -- halt it first")
 
     # attach / detach
+    def ready(self, t):
+        """Everything a debug session needs that can be checked without touching the chip, for the identified
+        Target `t`: the debug scripts (loaded in __init__) apply to it, its DFP gives the peripheral-freeze list
+        and FICD.BKBUG, and the DE file exists. Returns (freeze list, (FICD address, BKBUG bit), (DE path, DE
+        bytes)); raises Gen4Error / LookupError / FileNotFoundError otherwise. `flash --debug` calls it before
+        any erase or write, attach before it writes the DE."""
+        if t.name.lower() not in {p.lower() for p in self.identical}:
+            raise Gen4Error(f"{t.name}: its debug scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
+        if not t.device:
+            raise Gen4Error(f"{t.name} is not in the installed DFPs -- the freeze list is unknown")
+        return freeze_list(t.device), ficd_bkbug(t.device), find_de()
+
     def attach(self, backup_dir="."):
         """ICSP (resets the target), make sure the DE is in the test zone, enter debug mode. Leaves the target
         halted at its reset vector and returns the DE version. On any failure after ICSP entry the target is
@@ -263,12 +279,7 @@ class Debugger:
         t = ops.Target(self.pk, release=False)
         with t:
             try:
-                if t.name.lower() not in {p.lower() for p in self.identical}:
-                    raise Gen4Error(f"{t.name}: its debug scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
-                if not t.device:
-                    raise Gen4Error(f"{t.name} is not in the installed DFPs -- the freeze list is unknown")
-                freeze = freeze_list(t.device)
-                addr, bit = ficd_bkbug(t.device)
+                freeze, (addr, bit), _ = self.ready(t)
                 ficd = struct.unpack("<I", t.read(addr, 4))[0]
                 if ficd >> bit & 1:
                     raise Gen4Error(
@@ -353,7 +364,8 @@ class Debugger:
     def until(self, breaks, timeout=5.0):
         """Run from a halt with hardware breakpoints at `breaks` (1..5 program addresses) and wait until the
         target halts; return the PC. The breakpoints are gone after this call (the next run writes none). If no
-        breakpoint is hit within `timeout` s the target is halted and Gen4Error says where it stopped."""
+        breakpoint is hit within `timeout` s the target is halted and Gen4Error says where it stopped. A halt
+        whose PC is none of `breaks` is not taken as a hit: UnexpectedHalt (the target stays halted)."""
         if not breaks:
             raise ValueError("until: give at least one address")
         self._halted("until")
@@ -365,7 +377,11 @@ class Debugger:
                 self._wait("halted")
                 raise Gen4Error(f"no breakpoint hit within {timeout:g} s; halted at PC 0x{self.pc():08X}")
             time.sleep(0.02)
-        return self.pc()
+        pc = self.pc()
+        if pc not in breaks:
+            raise UnexpectedHalt(f"unexpected halt at PC 0x{pc:08X}: not one of the breakpoints "
+                                 f"({', '.join(f'0x{b:06X}' for b in breaks)}); the target is halted there")
+        return pc
 
     def step(self, n=1):
         """n single instruction steps from a halt; returns the PC after each."""

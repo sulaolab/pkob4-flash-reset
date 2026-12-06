@@ -33,9 +33,11 @@ def value(v):
 class FakeDe:
     """A PKOB4 (as gen4.Pkob4 / ops use it) with a target that has a debug executive."""
 
-    def __init__(self, zone=DE, attached=False, halted=True, fail=None, bad_write=False, ficd=0xFFFF7F5F, hit=True):
+    def __init__(self, zone=DE, attached=False, halted=True, fail=None, bad_write=False, ficd=0xFFFF7F5F, hit=True,
+                 stray=None):
         self.zone, self.attached, self.halted, self.ficd = bytearray(zone), attached, halted, ficd
         self.fail, self.bad_write, self.hit, self.pc = fail or {}, bad_write, hit, 0x8005B4
+        self.stray = stray  # a PC where the CPU halts on its own (not a breakpoint) after Run
         self.calls, self.params, self.serial = [], [], "FAKE"
         self.ram = {}
 
@@ -76,7 +78,9 @@ class FakeDe:
             self.halted = False
             blk = self.ram.get(0x2E24, bytes(52))
             armed = [struct.unpack_from("<I", blk, 16 + 4 * i)[0] for i in range(5) if blk[0] >> i & 1]
-            if armed and self.hit:          # the CPU reaches the first breakpoint at once
+            if self.stray is not None:      # e.g. a software trap, or a halt from another client
+                self.halted, self.pc = True, self.stray
+            elif armed and self.hit:        # the CPU reaches the first breakpoint at once
                 self.halted, self.pc = True, armed[0]
         if what == "SingleStep":
             self.pc += 2
@@ -339,6 +343,15 @@ class Breakpoints(Base):
         self.assertIn("Halt", pk.calls)
         self.assertTrue(pk.halted)
 
+    def test_a_halt_away_from_every_breakpoint_is_unexpected_and_3(self):
+        pk = self.attached(stray=0x81B80C)
+        rc, out = self.dbg(pk, "until", "0x812b40", "0x812afc")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("unexpected halt at PC 0x0081B80C: not one of the breakpoints (0x812B40, 0x812AFC)", out)
+        self.assertNotIn("breakpoint hit", out)
+        self.assertTrue(pk.halted)  # left where it stopped, for `pc` / `regs`
+        self.assertTrue(issubclass(dbg.UnexpectedHalt, dbg.Gen4Error))
+
     def test_step_from_a_halt_prints_each_pc(self):
         pk = self.attached()
         rc, out = self.dbg(pk, "step", "3")
@@ -426,6 +439,51 @@ class FlashDebug(Base):
         self.assertIn("no FICD word at 0x7F3010", out)
         self.assertEqual(self.programmed, [])
         self.assertNotIn("EnterDebugMode", pk.calls)
+
+    def test_debug_preconditions_are_checked_before_any_erase_or_write(self):
+        cases = {  # what is missing -> exit code, text
+            "debug scripts": (mock.patch.object(dbg, "load_scripts", side_effect=FileNotFoundError("no scripts.xml")),
+                              2, "no scripts.xml"),
+            "device support": (mock.patch.object(dbg, "load_scripts", return_value=(DBG_SCR, ["dsPIC33AK128MC106"])),
+                               3, "debug scripts differ"),
+            "DE file": (mock.patch.object(dbg, "find_de", side_effect=FileNotFoundError("no RIDE_*.hex")), 2,
+                        "no RIDE_*.hex"),
+            "freeze list": (mock.patch.object(dbg, "freeze_list", side_effect=LookupError("no freeze bits")), 2,
+                            "no freeze bits"),
+            "FICD": (mock.patch.object(dbg, "ficd_bkbug", side_effect=LookupError("no FICD")), 2, "no FICD"),
+        }
+        for name, (patch, code, text) in cases.items():
+            with self.subTest(missing=name), patch:
+                pk = FakeDe()
+                rc, out = self.flash(pk, self.hexfile(), "--debug", "--retry", "2")
+                self.assertEqual(rc, code, out)
+                self.assertIn(text, out)
+                self.assertEqual(self.programmed, [])  # nothing erased or written
+                self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])  # the old image runs again
+                self.assertNotIn("EnterDebugMode", pk.calls)
+
+    def test_attach_failure_after_programming_is_7_and_not_reflashed(self):
+        pk = FakeDe(fail={"EnterDebugMode": Gen4Error("EnterDebugMode: status 0x07")})
+        rc, out = self.flash(pk, self.hexfile(), "--debug", "--retry", "2")
+        self.assertEqual(rc, 7, out)
+        self.assertEqual(len(self.programmed), 1)  # --retry 2 does not program the chip again
+        self.assertNotIn("attempt 2", out)
+        self.assertIn("programmed and verified (BKBUG=0), but debug attach/run failed", out)
+        self.assertIn("EnterDebugMode: status 0x07", out)
+        self.assertIn("exit=7", out)
+
+    def test_run_failure_after_attach_is_7_too(self):
+        pk = FakeDe(fail={"Run": Gen4Error("Run: status 0x07")})
+        rc, out = self.flash(pk, self.hexfile(), "--debug", "--retry", "1")
+        self.assertEqual((rc, len(self.programmed)), (7, 1), out)
+        self.assertIn("Run: status 0x07", out)
+
+    def test_attach_failure_that_leaves_the_target_in_reset_is_6(self):
+        pk = FakeDe(fail={"EnterDebugMode": Gen4Error("EnterDebugMode: status 0x07"),
+                          "ReleaseMCLR": Gen4Error("ReleaseMCLR: status 0x07")})
+        rc, out = self.flash(pk, self.hexfile(), "--debug", "--retry", "2")
+        self.assertEqual((rc, len(self.programmed)), (6, 1), out)
+        self.assertIn("debug attach failed", out)
 
     def test_debug_with_reset_or_fast_is_1_and_touches_nothing(self):
         for extra in ("--reset-after-flash", "--fast"):

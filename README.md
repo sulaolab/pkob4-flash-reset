@@ -40,6 +40,7 @@ Abbreviations are refused too (`--verb` for `--verbose`, `--fas` for `--fast`): 
 | 3 | operation failed: no PKOB4 connected for `--list`, device mismatch, HEX outside the chip's memory map, erase/verify failure, script error, every probe failed |
 | 5 | unexpected exception |
 | 6 | the target may have been left held in reset: ExitTMOD / MCLR release failed, either after the operation succeeded or while an error was being handled (the message then quotes that original error). Not retried; replug or power-cycle. For `read_udid_pkob4` the UDID is still printed. For `--probe`, one board that could not be released gives exit 6 even if the others read fine |
+| 7 | `flash --debug` only: programmed and verified, but the debug attach / run after it failed. Not retried |
 
 Default `--retry`: flash 0, reset 1, udid 1 (as before). A failed attempt after ICSP entry always leaves
 ICSP and releases the target, and a failed data transfer ends the GEN4 session, before the error is reported.
@@ -75,8 +76,12 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 - `flash --debug` does that: it clears BKBUG in a copy of the HEX (the file is not changed), programs it, then
   attaches and runs, so the board does not look dead. Give it a HEX from a **debug build** (it reserves the DE's RAM
   at 0x4000-0x404F; MPLAB's own debug HEX still has BKBUG=1, MPLAB clears it while programming, as `--debug` does).
-  A HEX without the FICD word is refused before anything is written. `--debug` does not combine with
-  `--reset-after-flash` or `--fast`.
+  Everything the debug session needs is checked **before any flash erase or write**: the debug scripts, that the device
+  is supported, its peripheral-freeze list and FICD in the DFP, the DE file, and the FICD word in the HEX. A refusal
+  there releases the target so the old image runs again (exit 2 for missing pack files, 3 otherwise).
+  If the attach or run after a verified flash fails, the exit is **7** and the flash is **not retried** (`--retry`
+  does not apply): the chip is fine, use `dbg attach` / `dbg run`. If the target could not be released then, it is 6.
+  `--debug` does not combine with `--reset-after-flash` or `--fast`.
   An image with BKBUG=0 does **not run on its own after a reset**: the CPU waits at its reset vector for a debugger.
   To run it, use `attach` + `run`, or program a normal image again.
 - `attach` checks the debug executive in the test zone (0x7F0000). If it is missing or different, `attach` first
@@ -87,8 +92,9 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 - `peek`/`poke`/`pc`/`regs`/`until`/`step` need a halted target. `regs` shows W0-W15, SR and FCR from the DE
   register cache (0x7BFE20). Other non-zero words of that cache are printed raw (not decoded yet).
 - `until ADDR [ADDR ...]` sets up to 5 hardware breakpoints (program addresses, e.g. from `xc-dsc-nm`), runs and
-  waits for a hit (`--timeout`, default 5 s). No hit: the target is halted and the call fails (exit 3). The
-  breakpoints last for that run only. The register values are the ones the MPLAB X IDE writes (captured 2026-12-06);
+  waits for a hit (`--timeout`, default 5 s). No hit: the target is halted and the call fails (exit 3). A halt
+  at a PC that is none of the breakpoints is not a hit: `unexpected halt at PC ...` (exit 3, the target stays
+  halted there). The breakpoints last for that run only. The register values are the ones the MPLAB X IDE writes (captured 2026-12-06);
   the ones `mdb`'s `break` writes never halted on AK512 and left the PKOB4 hung until it was re-plugged.
 - `step [N]` = N single instruction steps, printing the PC after each. A step into a call goes into it.
 - Not yet: software or data breakpoints, source-line step / step over, symbols, dsPIC33CK.
