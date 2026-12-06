@@ -1,6 +1,6 @@
 """Command-line front ends, argument- and exit-code-compatible with the retired .NET/Java exes.
 
-  flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before OUT]
+  flash_pkob4      --serial SN --hex F [--reset-after-flash | --debug] [--device D] [--fast] [--backup-before OUT]
   reset_pkob4      --serial SN | --list [--probe --serial SN[,SN] | --probe-all]   (--device accepted, not checked)
   read_udid_pkob4  --serial SN [--device D]
   pkob4_cli.py dbg --serial SN ACTION [ACTION ...]   (prototype debugger, see dbg_main)
@@ -21,15 +21,18 @@ exit codes (same meaning as the old exes)
     succeeded or while an error was being handled (the message then quotes that original error).
     Not retried; replug / power-cycle. For --probe it outranks 0 and 3: one stuck board is
     reported even if the others read fine.
+  7 flash --debug only: programmed and verified, but the debug attach / run after it failed. Not retried
+    (the flash is fine; run `dbg attach` / `dbg run`, or program a normal image). New with --debug.
 default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
 import os
+import re
 import struct
 import sys
 import time
 
-USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED = 1, 2, 3, 5, 6
+USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED, DEBUG_FAILED = 1, 2, 3, 5, 6, 7
 
 
 def _deps():
@@ -141,7 +144,7 @@ def _run(tag, a, body):
         except Exception as e:  # noqa: BLE001 -- Gen4Error, USBError, RuntimeError(device mismatch)...
             print(f"[{tag}] failed: {type(e).__name__}: {e}", flush=True)
             rc = FAILED
-        if rc in (0, LEAVE_FAILED):
+        if rc in (0, LEAVE_FAILED, DEBUG_FAILED):  # DEBUG_FAILED: flashed fine, so never program it again
             break
     verdict = "succeeded" if rc == 0 else "FAILED"
     print(f"[{tag}] done: {tag} {verdict} in {time.perf_counter() - t0:.1f}s  serial={a.serial}  exit={rc}", flush=True)
@@ -169,17 +172,26 @@ def flash_main(argv):
     ap.add_argument("--fast", action="store_true",
                     help="erase only the pages the HEX touches (config words must already match)")
     ap.add_argument("--backup-before", metavar="OUT_HEX", help="read the whole chip to OUT_HEX first")
+    ap.add_argument("--debug", action="store_true",
+                    help="program with FICD.BKBUG=0 (debugger enabled), then `dbg attach` + `run`: the image runs "
+                         "under the debug executive. Use a HEX from a debug build (it reserves the DE's RAM at "
+                         "0x4000-0x404F). A reset then stops the CPU at its reset vector. If the DE has to be written to the "
+                         "test zone, the old zone page is saved next to the HEX")
     a = ap.parse_args(argv)
     a.retry = 0 if a.retry is None else a.retry
     if a.list:
         return _list()
     if not a.serial or not a.hex:
         ap.error("--serial and --hex are required")
+    if a.debug and (a.reset_after_flash or a.fast):
+        ap.error("--debug cannot be combined with --reset-after-flash (a reset parks a BKBUG=0 image) or --fast "
+                 "(the chip's FICD would have to match already)")
     if not os.path.isfile(a.hex):
         print(f"HEX file not found: {a.hex}", file=sys.stderr)
         return NOT_FOUND
     if a.dry_run:
-        print(f"[flash] dry run: would program {a.hex} -> {a.serial} ({'pages' if a.fast else 'chip erase'})")
+        print(f"[flash] dry run: would program {a.hex} -> {a.serial} ({'pages' if a.fast else 'chip erase'}"
+              f"{', debug: BKBUG=0 then attach + run' if a.debug else ''})")
         return 0
     from intelhex import IntelHex
     from . import ops
@@ -189,13 +201,22 @@ def flash_main(argv):
         return FAILED
 
     def body():
+        nonlocal h
         with ops.open_tool(a.serial) as pk:
             t = ops.Target(pk, release=a.reset_after_flash)
+            d = None
             with t:
-                try:
-                    how = _check_device(t, a)  # mismatch -> refuse BEFORE the chip is touched
-                except RuntimeError:
-                    t.release = True  # nothing was touched: let the image that was running run again
+                try:  # every refusal here comes BEFORE any flash erase or write
+                    how = _check_device(t, a)
+                    if a.debug:
+                        from . import dbg
+                        # Everything the debug session will need that can be known now (debug scripts, device
+                        # support, freeze list, FICD, DE file): an attach failure after a chip erase is the worst case.
+                        d = dbg.Debugger(pk, log=lambda s: print(f"[flash] {s}", flush=True))
+                        d.ready(t)
+                        h = _debug_image(h, t)
+                except BaseException:
+                    t.release = True  # nothing was erased or written: let the image that was running run again
                     raise
                 print(f"[flash] target {t.name} (Device Id 0x{t.devid:04X}, Vdd {t.vdd} mV; {how})", flush=True)
                 if a.backup_before:
@@ -204,9 +225,47 @@ def flash_main(argv):
             if t.leave_error:  # programmed and verified, but the target is not running
                 print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)
                 return LEAVE_FAILED
+            if d:
+                # Without this the board would look dead: a BKBUG=0 image waits at its reset vector.
+                # The flash is done and verified, so a failure here is reported as its own exit code and the
+                # attempt loop does not program the chip again.
+                from .gen4 import ReleaseError
+                try:
+                    ver = d.attach(os.path.dirname(os.path.abspath(a.hex)))
+                    d.run()
+                except ReleaseError as e:
+                    print(f"[flash] programmed and verified, but debug attach failed and {e}", flush=True)
+                    return LEAVE_FAILED
+                except Exception as e:  # noqa: BLE001
+                    print(f"[flash] programmed and verified (BKBUG=0), but debug attach/run failed: "
+                          f"{type(e).__name__}: {e}. Not retried: the flash is fine, run `dbg attach` / `dbg run`, "
+                          "or program a normal image to run standalone", flush=True)
+                    return DEBUG_FAILED
+                print(f"[flash] debug: attached (DE {ver:06X}) and running. `dbg` works now; a reset stops the "
+                      "image at its reset vector, program a normal image to run standalone", flush=True)
         return 0
 
     return _run("flash", a, body)
+
+
+def _debug_image(h, t):
+    """A copy of HEX `h` with FICD.BKBUG cleared (debugger enabled), as MPLAB's debug Program writes it.
+    RuntimeError (nothing touched) if the HEX has no FICD word: the erased chip would then keep BKBUG=1."""
+    from intelhex import IntelHex
+    from . import dbg
+    if not t.device:
+        raise RuntimeError(f"--debug: {t.name} is not in the installed DFPs -- FICD is unknown")
+    addr, bit = dbg.ficd_bkbug(t.device)
+    if not any(s <= addr and addr + 4 <= e for s, e in h.segments()):
+        raise RuntimeError(f"--debug: {t.name}: the HEX has no FICD word at 0x{addr:06X}, so BKBUG cannot be "
+                           "cleared (nothing was written)")
+    word = bytes(h.tobinarray(start=addr, size=4))
+    out = IntelHex(h)
+    out[addr + bit // 8] = word[bit // 8] & ~(1 << bit % 8)
+    new = bytes(out.tobinarray(start=addr, size=4))
+    print(f"[flash] debug: FICD 0x{addr:06X} 0x{int.from_bytes(word, 'little'):08X} -> "
+          f"0x{int.from_bytes(new, 'little'):08X} (BKBUG=0, bit {bit})", flush=True)
+    return out
 
 
 def reset_main(argv):
@@ -279,7 +338,7 @@ def udid_main(argv):
 
 DBG_ACTIONS = {  # name: (number of numeric arguments, how many of them are optional)
     "attach": (0, 0), "detach": (0, 0), "status": (0, 0), "halt": (0, 0), "run": (0, 0), "pc": (0, 0),
-    "regs": (0, 0), "peek": (2, 1), "poke": (2, 0)}
+    "regs": (0, 0), "peek": (2, 1), "poke": (2, 0), "until": (5, 4), "step": (1, 1)}
 
 
 def _dbg_actions(tokens):
@@ -303,9 +362,15 @@ def _dbg_actions(tokens):
             i += 1
         if len(args) < n - optional:
             raise ValueError(f"{name}: needs {n - optional} number(s)")
+        if i < len(tokens) and tokens[i] not in DBG_ACTIONS and re.fullmatch(r"(0[xX])?[0-9a-fA-F]+", tokens[i]):
+            raise ValueError(f"{name}: takes at most {n} number(s), got {tokens[i]!r} after them")
         if name == "peek" and len(args) == 2 and not 1 <= args[1] <= 256:
             raise ValueError("peek: the word count must be 1..256")
         if name == "peek" and len(args) == 1:
+            args.append(1)
+        if name == "step" and args and not 1 <= args[0] <= 1000:
+            raise ValueError("step: the count must be 1..1000")
+        if name == "step" and not args:
             args.append(1)
         out.append((name, args))
     return out
@@ -318,6 +383,11 @@ def dbg_main(argv):
       halt | run | status | pc | regs
       peek ADDR [N]  N 32-bit words of data memory (SFR/RAM) at ADDR (default 1)
       poke ADDR VAL  write one 32-bit word
+      until ADDR [ADDR ...]
+                     run from a halt with hardware breakpoints at up to 5 program addresses and wait until one
+                     is hit (--timeout s, default 5; on timeout the target is halted and the call fails, exit 3).
+                     The breakpoints last for this run only
+      step [N]       N single instruction steps (default 1), printing the PC after each
       detach         run (if halted) and end: the image keeps running under the debug executive. A reset then
                      stops it at the reset vector (FICD.BKBUG=0); program a normal image to run standalone
     attach needs an image programmed with FICD.BKBUG=0 (debugger enabled) and refuses otherwise.
@@ -329,10 +399,13 @@ def dbg_main(argv):
     ap.add_argument("--serial")
     ap.add_argument("--backup-dir", default=".", help="where attach saves the test-zone page before writing the DE")
     ap.add_argument("--dry-run", action="store_true", help="check the arguments and stop")
+    ap.add_argument("--timeout", type=float, default=5.0, help="seconds `until` waits for a breakpoint (default 5)")
     ap.add_argument("actions", nargs="+", metavar="ACTION")
     a = ap.parse_intermixed_args(argv)
     if not a.serial:
         ap.error("--serial is required")
+    if not 0 < a.timeout <= 3600:
+        ap.error("--timeout must be in (0, 3600] s")
     try:
         acts = _dbg_actions(a.actions)
     except ValueError as e:
@@ -365,6 +438,11 @@ def dbg_main(argv):
                     print("[dbg] running", flush=True)
                 elif name == "pc":
                     print(f"[dbg] PC 0x{d.pc():08X}", flush=True)
+                elif name == "until":
+                    print(f"[dbg] breakpoint hit: halted at PC 0x{d.until(args, a.timeout):08X}", flush=True)
+                elif name == "step":
+                    for i, pc in enumerate(d.step(args[0]), 1):
+                        print(f"[dbg] step {i}: PC 0x{pc:08X}", flush=True)
                 elif name == "regs":
                     for k, v in d.regs().items():
                         print(f"[dbg] {k:>5s} = 0x{v:08X}", flush=True)
