@@ -265,5 +265,5 @@ def pulse_reset(pk, ms=50):
     _release_mclr(pk)
 
 
-def open_tool(serial):
-    return Pkob4(serial)
+def open_tool(serial, setup=True):
+    return Pkob4(serial, setup)

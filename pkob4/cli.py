@@ -3,6 +3,7 @@
   flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before OUT]
   reset_pkob4      --serial SN | --list [--probe --serial SN[,SN] | --probe-all]   (--device accepted, not checked)
   read_udid_pkob4  --serial SN [--device D]
+  pkob4_cli.py dbg --serial SN ACTION [ACTION ...]   (prototype debugger, see dbg_main)
 Accepted for compatibility and ignored: --timeout --warm-timeout --cold-timeout --reset-device.
 Any other option -- including the removed Java ones (--check-java --shutdown-boost --clean-java) -- is an
 error (exit 1) and nothing is done. So is an abbreviation of a real option (--verb, --fas): every
@@ -24,6 +25,7 @@ default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
 import os
+import struct
 import sys
 import time
 
@@ -275,6 +277,112 @@ def udid_main(argv):
     return rc
 
 
+DBG_ACTIONS = {  # name: (number of numeric arguments, how many of them are optional)
+    "attach": (0, 0), "detach": (0, 0), "status": (0, 0), "halt": (0, 0), "run": (0, 0), "pc": (0, 0),
+    "regs": (0, 0), "peek": (2, 1), "poke": (2, 0)}
+
+
+def _dbg_actions(tokens):
+    """['peek', '0x3188', 'halt'] -> [('peek', [0x3188]), ('halt', [])]. ValueError on anything else, so a
+    mistyped action never reaches the board."""
+    out, i = [], 0
+    while i < len(tokens):
+        name = tokens[i]
+        if name not in DBG_ACTIONS:
+            raise ValueError(f"unknown action {name!r} (one of: {', '.join(DBG_ACTIONS)})")
+        n, optional = DBG_ACTIONS[name]
+        args, i = [], i + 1
+        while len(args) < n and i < len(tokens) and tokens[i] not in DBG_ACTIONS:
+            try:
+                v = int(tokens[i], 0)
+            except ValueError:
+                raise ValueError(f"{name}: {tokens[i]!r} is not a number") from None
+            if not 0 <= v <= 0xFFFFFFFF:
+                raise ValueError(f"{name}: {tokens[i]} is out of the 32-bit range")
+            args.append(v)
+            i += 1
+        if len(args) < n - optional:
+            raise ValueError(f"{name}: needs {n - optional} number(s)")
+        if name == "peek" and len(args) == 2 and not 1 <= args[1] <= 256:
+            raise ValueError("peek: the word count must be 1..256")
+        if name == "peek" and len(args) == 1:
+            args.append(1)
+        out.append((name, args))
+    return out
+
+
+def dbg_main(argv):
+    """Prototype debugger (dsPIC33AK only; SPEC_debugger_ak). Actions run in order on one connection:
+      attach         ICSP (RESETS the target), DE into the test zone if missing (old page saved to --backup-dir),
+                     enter debug mode; the target is left halted at its reset vector
+      halt | run | status | pc | regs
+      peek ADDR [N]  N 32-bit words of data memory (SFR/RAM) at ADDR (default 1)
+      poke ADDR VAL  write one 32-bit word
+      detach         run (if halted) and end: the image keeps running under the debug executive. A reset then
+                     stops it at the reset vector (FICD.BKBUG=0); program a normal image to run standalone
+    attach needs an image programmed with FICD.BKBUG=0 (debugger enabled) and refuses otherwise.
+    The session lives in the target: attach once, then later calls need no attach.
+    exit: 0 ok, 1 usage, 2 PKOB4 / packs / DE file not found, 3 failed (incl. not attached, BKBUG=1), 6 the target
+    may be held in reset (a failed attach could not release it)."""
+    ap = argparse.ArgumentParser(prog="pkob4_cli.py dbg", allow_abbrev=False,
+                                 description=dbg_main.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--serial")
+    ap.add_argument("--backup-dir", default=".", help="where attach saves the test-zone page before writing the DE")
+    ap.add_argument("--dry-run", action="store_true", help="check the arguments and stop")
+    ap.add_argument("actions", nargs="+", metavar="ACTION")
+    a = ap.parse_intermixed_args(argv)
+    if not a.serial:
+        ap.error("--serial is required")
+    try:
+        acts = _dbg_actions(a.actions)
+    except ValueError as e:
+        ap.error(str(e))
+    if a.dry_run:
+        print(f"[dbg] dry run: would do {' '.join(n for n, _ in acts)} on {a.serial}")
+        return 0
+    a.retry = 0  # never retried: an attach resets the board, a run/poke must not happen twice
+    from . import dbg, ops
+
+    def body():
+        # The tool set-up is sent only when this call starts or ends a session: re-sending it to a running
+        # debug session sometimes makes the next DE command hang (see gen4.Pkob4).
+        setup = any(n == "attach" for n, _ in acts)
+        with ops.open_tool(a.serial, setup=setup) as pk:
+            d = dbg.Debugger(pk, log=lambda s: print(f"[dbg] {s}", flush=True))
+            for name, args in acts:
+                if name == "attach":
+                    ver = d.attach(a.backup_dir)
+                    print(f"[dbg] attached: DE version {ver:06X}, halted at PC 0x{d.pc():08X}", flush=True)
+                elif name == "detach":
+                    d.detach()
+                    print("[dbg] detached: left running (a reset stops it while FICD.BKBUG=0)", flush=True)
+                elif name == "status":
+                    print(f"[dbg] {d.state()}", flush=True)
+                elif name == "halt":
+                    print(f"[dbg] halted at PC 0x{d.halt():08X}", flush=True)
+                elif name == "run":
+                    d.run()
+                    print("[dbg] running", flush=True)
+                elif name == "pc":
+                    print(f"[dbg] PC 0x{d.pc():08X}", flush=True)
+                elif name == "regs":
+                    for k, v in d.regs().items():
+                        print(f"[dbg] {k:>5s} = 0x{v:08X}", flush=True)
+                elif name == "peek":
+                    addr, n = args
+                    data = d.peek(addr, 4 * n)
+                    for i in range(0, len(data), 16):
+                        words = " ".join(f"0x{w:08X}" for w in struct.unpack_from(f"<{min(16, len(data) - i) // 4}I", data, i))
+                        print(f"[dbg] 0x{addr + i:06X}: {words}", flush=True)
+                elif name == "poke":
+                    addr, val = args
+                    d.poke(addr, struct.pack("<I", val))
+                    print(f"[dbg] 0x{addr:06X} <- 0x{val:08X}", flush=True)
+        return 0
+
+    return _run("dbg", a, body)
+
+
 def _quiet(body, a):
     """Same attempt/retry policy as _run, without the progress lines (the old udid tool was quiet)."""
     from .gen4 import ReleaseError
@@ -321,9 +429,9 @@ class _Tolerant:
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
-    tools = {"flash": flash_main, "reset": reset_main, "udid": udid_main}
+    tools = {"flash": flash_main, "reset": reset_main, "udid": udid_main, "dbg": dbg_main}
     if not argv or argv[0] not in tools:
-        print("usage: pkob4_cli.py {flash|reset|udid} [options]   (see --help of each)", file=sys.stderr)
+        print("usage: pkob4_cli.py {flash|reset|udid|dbg} [options]   (see --help of each)", file=sys.stderr)
         return USAGE_ERR
     sys.stdout, sys.stderr = _Tolerant(sys.stdout), _Tolerant(sys.stderr)
     _deps()

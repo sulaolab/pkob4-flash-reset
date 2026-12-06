@@ -58,6 +58,29 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
 
+## Debugger (prototype): `pkob4_cli.py dbg`
+Stop the running chip and read or write its SFRs and RAM, without `mdb` or Java. Only dsPIC33AK. It was verified on a dsPIC33AK512MPS512
+Curiosity board, and the values matched `mdb` (`x /r1xw 0x3188` = `0x80028101`, `0x31A0` = `0x00740081`).
+```powershell
+python pkob4_cli.py dbg --serial <SN> attach            # RESETS the target; it is left halted at its reset vector
+python pkob4_cli.py dbg --serial <SN> run
+python pkob4_cli.py dbg --serial <SN> halt pc peek 0x3188 peek 0x4000 4 regs
+python pkob4_cli.py dbg --serial <SN> poke 0x4000 0x12345678 run
+python pkob4_cli.py dbg --serial <SN> detach            # = run and end
+```
+- The image must be programmed with **FICD.BKBUG = 0** (0x7F3010 bit 7, the debugger is enabled), as `mdb` programs a debug session.
+  `attach` reads FICD and refuses BKBUG=1 (exit 3). Nothing is written in that case and the image runs again.
+  An image with BKBUG=0 does **not run on its own after a reset**: the CPU waits at its reset vector for a debugger.
+  To run it, use `attach` + `run`, or program a normal image again.
+- `attach` checks the debug executive in the test zone (0x7F0000). If it is missing or different, `attach` first
+  saves that page to `--backup-dir`, then writes the DE as `mdb` does.
+  The DE is the one `RIDE_*.hex` of the installed PKOB4_TP that starts at 0x7F0000.
+- The debug session lives in the target. After one `attach`, each later call is a new process and needs no ICSP.
+  These calls skip the tool set-up on connect: re-sending it to a running session made a later command hang about 1 time in 10.
+- `peek`/`poke`/`pc`/`regs` need a halted target. `regs` shows W0-W15 from the DE register cache (0x7BFE20).
+  The rest of that cache is printed raw (not decoded yet).
+- Not yet: breakpoints, single step, symbols, dsPIC33CK.
+
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
 - `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo

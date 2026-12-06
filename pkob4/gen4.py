@@ -53,10 +53,15 @@ def list_serials():
 
 class Pkob4:
     """One claimed PKOB4. Use as a context manager: claims IF0, drains stale replies, and always
-    drains again on exit (a left-over zero-length packet makes the next mdb/ipecmd fail)."""
+    drains again on exit (a left-over zero-length packet makes the next mdb/ipecmd fail).
 
-    def __init__(self, serial):
+    setup=False skips the tool set-up on connect. Only for talking to a debug session that an earlier
+    connection set up (dbg halt / run / peek ...): re-sending the set-up while the debug executive runs
+    made a later DE command hang about 1 time in 10 on dsPIC33AK512 (2026-12-06; 0 in 50 without it)."""
+
+    def __init__(self, serial, setup=True):
         self.serial = serial
+        self.setup = setup
         self.dev = None
         self.trace = []
 
@@ -72,7 +77,8 @@ class Pkob4:
             raise LookupError(f"PKOB4 {self.serial} not found")
         usb.util.claim_interface(self.dev, 0)
         self.drain()
-        self.tool_setup()
+        if self.setup:
+            self.tool_setup()
         return self
 
     def __exit__(self, *exc):
