@@ -69,6 +69,9 @@ class FakePk:
         self.calls.append(what)
 
 
+AK_TWO = ["dsPIC33AK512MPS512", "dsPIC33AK1024MPS614"]  # a --device that the tool pack supports but is not the chip
+
+
 def patched(identical=("dsPIC33AK512MPS512",), dev=DEV):
     return [mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, list(identical), "fake")),
             mock.patch.object(ops.packs, "load_devices", return_value=dev)]
@@ -395,7 +398,7 @@ class ExitCodes(Base):
         def run(dev):
             with mock.patch("pkob4.gen4.list_serials", return_value=["A"]), \
                     mock.patch.object(ops, "open_tool") as op, \
-                    mock.patch.object(ops, "make_target", side_effect=RuntimeError("stop")) as mt:
+                    mock.patch.object(ops, "make_target", side_effect=RuntimeError("stop")) as mt,                     mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, ["dsPIC33CK1024MP710"], "fake")):
                 rc = self.run_cli(cli.reset_main, ["--list", "--probe", "--serial", "A", "--device", dev])[0]
             return rc, op, mt
         rc, op, mt = run("dsPIC33CK256MC005")
@@ -535,7 +538,7 @@ class ExitCodes(Base):
 
     def test_flash_device_mismatch_refuses_before_the_chip_is_touched_and_lets_it_run(self):
         pk = FakePk()
-        with mock.patch.object(ops.Target, "program") as prog, mock.patch.object(ops.Target, "backup") as bk:
+        with mock.patch.object(ops.Target, "program") as prog, mock.patch.object(ops.Target, "backup") as bk,                 mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, AK_TWO, "fake")):
             rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(),
                                                        "--device", "33AK1024MPS614", "--backup-before", "x.hex"], pk)
         self.assertEqual(rc, 3)
@@ -545,7 +548,7 @@ class ExitCodes(Base):
         self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])  # nothing was erased: the old image runs again
 
     def test_udid_device_guard_mismatch_is_3_and_match_is_ok(self):
-        with mock.patch.object(ops.Target, "udid", return_value=(1, 2, 3, 4)):
+        with mock.patch.object(ops.Target, "udid", return_value=(1, 2, 3, 4)),                 mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, AK_TWO, "fake")):
             rc, out, _ = self.run_cli(cli.udid_main, ["--serial", "S", "--device", "33AK1024MPS614", "--retry", "0"],
                                       FakePk())
             self.assertEqual(rc, 3)

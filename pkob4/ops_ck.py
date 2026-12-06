@@ -11,10 +11,15 @@ What differs from dsPIC33AK (learned on ck-ev97 = dsPIC33CK1024MP710, 2026-12-01
   FSIGN (cfg + 0x14), a hidden word the HEX does not carry: if it is not 0xFF7FFF the chip does
   not boot, and verify cannot see it. EraseChip with parameter 0 erases the chip AND puts FSIGN
   back to 0xFF7FFF; a page erase of the config page leaves it blank (= dead board, 12-01).
-- FBOOT (DFP WORMHoleSector "bootcfg", PC 0x801800) selects single / dual partition. The HEX
-  carries it; EraseChip does not change it. Only an FBOOT equal to the chip's is accepted (changing
-  the partition mode needs WriteFBOOT and is not implemented), and a dual-partition image
-  (data at PC >= 0x400000) is refused.
+  A HEX may carry FSIGN only at its factory value (a backup() of a good chip does): it is never
+  written -- EraseChip(0) puts it back and the read-back after programming proves it.
+- FBOOT (DFP WORMHoleSector "bootcfg", PC 0x801800) selects single / dual partition (BTMODE field,
+  definition read from the DFP: packs._fboot). Single or dual is the application's choice; this
+  tool only knows the single-partition memory map (config words and FSIGN at the top of flash), so
+  it programs a chip only after reading that its FBOOT says single partition, refuses a chip in a
+  dual-partition mode, a HEX whose FBOOT differs from the chip's (changing the mode needs WriteFBOOT,
+  not implemented) and a dual-partition image (data at PC >= 0x400000). Dual-partition support would
+  be an addition (its own map), not a change of this check.
 Every refusal comes before the first erase.
 """
 import struct
@@ -99,7 +104,9 @@ class CkTarget(ops.Target):
     def classify(self, h):
         """(program words, config words, FBOOT words) of the HEX, each {PC: word}. Refuses (Gen4Error,
         nothing touched) a HEX with no data, data outside program / config / FBOOT memory, partition-2
-        data, or data in the FSIGN double-word."""
+        data, or an FSIGN double-word other than blank / factory (0xFF7FFF, 0xFFFFFF). A factory FSIGN
+        (as backup() saves it) is dropped from the config words: it is restored by EraseChip(0), never
+        written, and checked by verify / the FSIGN read-back."""
         (flo, fhi), (clo, chi), boot = self.regions()
         words = hex_words(h)
         if not words:
@@ -121,10 +128,29 @@ class CkTarget(ops.Target):
             raise Gen4Error(f"HEX has {len(stray)} instruction(s) {what} (first PC 0x{min(stray):06X}): "
                             "nothing was erased or written")
         fsign = clo + FSIGN_OFF
-        if any(conf.get(pc, BLANK) != BLANK for pc in (fsign, fsign + 2)):
-            raise Gen4Error(f"HEX writes the FSIGN double-word at PC 0x{fsign:06X}: refused (the chip would not "
-                            "boot or the write would fail); nothing was erased or written")
+        if conf.get(fsign, BLANK) not in (BLANK, FSIGN_FACTORY) or conf.get(fsign + 2, BLANK) != BLANK:
+            raise Gen4Error(f"HEX writes the FSIGN double-word at PC 0x{fsign:06X} with "
+                            f"{conf.get(fsign, BLANK):06X} {conf.get(fsign + 2, BLANK):06X}, not the factory "
+                            f"{FSIGN_FACTORY:06X} {BLANK:06X}: refused (the chip would not boot or the write would fail); "
+                            "nothing was erased or written")
+        conf.pop(fsign, None)
+        conf.pop(fsign + 2, None)
         return prog, conf, fb
+
+    def _check_single_partition(self):
+        """Refuse (before any erase) a chip whose FBOOT is not single partition, or whose FBOOT the DFP
+        does not describe so that it cannot be read. A part without FBOOT has one partition only."""
+        fb = self.device.get("fboot")
+        if fb == "absent":
+            return
+        if not fb:
+            raise Gen4Error(f"{self.name}: the DFP's FBOOT / BTMODE definition is not understood, so single-partition "
+                            "mode cannot be confirmed: nothing was erased or written")
+        w = self.read_words(fb["pc"], 1)[0]
+        if w & fb["mask"] != fb["single"]:
+            raise Gen4Error(f"{self.name} is in a dual-partition mode (FBOOT 0x{w:06X} at PC 0x{fb['pc']:06X}, "
+                            f"BTMODE {w & fb['mask']:X}, single = {fb['single']:X}): this tool supports single-partition "
+                            "chips only; nothing was erased or written")
 
     def _check_fboot(self, fb):
         if not fb:
@@ -167,9 +193,16 @@ class CkTarget(ops.Target):
         match and the config page must not hold program data (its erase would blank FSIGN)."""
         (flo, fhi), (clo, chi), _ = self.regions()
         prog, conf, fb = self.classify(h)  # validated before the first erase
+        self._check_single_partition()
         self._check_fboot(fb)
         cfg_page = clo & ~(PAGE - 1)
         fsign = clo + FSIGN_OFF
+        if not full:  # a page erase cannot restore FSIGN: a chip whose FSIGN is not factory needs EraseChip(0)
+            sign = self.read_words(fsign, 1)[0]
+            if sign != FSIGN_FACTORY:
+                raise Gen4Error(f"FSIGN (PC 0x{fsign:06X}) is {sign:06X}, not {FSIGN_FACTORY:06X}: the chip will not boot; "
+                                "--fast cannot repair it, flash without --fast (EraseChip restores FSIGN). "
+                                "Nothing was erased or written")
         t = time.perf_counter()
         if full:
             pages = sorted({pc & ~(PAGE - 1) for pc in (*prog, *conf)} | {cfg_page})

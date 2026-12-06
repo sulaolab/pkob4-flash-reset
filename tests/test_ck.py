@@ -26,7 +26,8 @@ FBOOT = 0x801800
 DEV = {0xA065: {"name": "DSPIC33CK1024MP710",
                 "code": [(0, 4), (4, 0x200), (0x200, 0xAFF00), (0x200, 0x57F00),
                          (0x400000, 0x400004), (0x400004, 0x400200), (0x400200, 0x457F00)],
-                "config": [(0x57F00, 0x58000), (0xAFF00, 0xB0000), (0x457F00, 0x458000), (FBOOT, FBOOT + 4)]}}
+                "config": [(0x57F00, 0x58000), (0xAFF00, 0xB0000), (0x457F00, 0x458000), (FBOOT, FBOOT + 4)],
+                "fboot": {"pc": FBOOT, "mask": 0x3, "single": 0x3}}}
 UDID = (0x0E135C, 0x002710, 0x000005, 0x000125, 0x000106)
 
 
@@ -153,7 +154,7 @@ class CkFamily(unittest.TestCase):
     def test_a_hex_that_writes_fsign_is_refused(self):
         with self.target() as t:
             with self.assertRaises(Gen4Error) as cm:
-                t.program(image(extra={FSIGN: 0xFF7FFF}), log=lambda *_: None)
+                t.program(image(extra={FSIGN: 0x000000}), log=lambda *_: None)
         self.assertIn("FSIGN", str(cm.exception))
         self.assertNotIn("EraseChip", [c[0] for c in self.chip.calls])
 
@@ -195,6 +196,104 @@ class CkFamily(unittest.TestCase):
         self.assertEqual(got[FSIGN], ops_ck.FSIGN_FACTORY)  # the hidden word is in the backup
         for pc, w in ops_ck.hex_words(image()).items():
             self.assertEqual(got.get(pc, ops_ck.BLANK), w, hex(pc))
+
+    def backup_of(self, d):
+        p = os.path.join(d, "b.hex")
+        with self.target() as t:
+            t.backup(p)
+        return IntelHex(p)
+
+    def assert_chip_holds(self, h):
+        for pc, w in ops_ck.hex_words(h).items():
+            self.assertEqual(self.chip.word(pc), w, hex(pc))
+
+    def test_a_backup_flashes_back_full_and_fsign_is_restored_not_written(self):
+        a = image(extra={0x3000: 0x00AAAA})
+        with self.target() as t:
+            t.program(a, full=True, log=lambda *_: None)
+        with tempfile.TemporaryDirectory() as d:
+            b = self.backup_of(d)
+            with self.target() as t:  # another image in between
+                t.program(image(extra={0x5000: 0x00BBBB}), full=True, log=lambda *_: None)
+            self.chip.calls.clear()
+            with self.target() as t:
+                t.program(b, full=True, log=lambda *_: None)
+        self.assert_chip_holds(a)
+        self.assertNotIn(0x5000, self.chip.mem)
+        self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
+        self.assertNotIn(("WriteProgmem", FSIGN), self.chip.calls)  # restored by EraseChip(0), not written
+
+    def test_a_backup_flashes_back_fast(self):
+        a = image(extra={0x3000: 0x00AAAA})
+        with self.target() as t:
+            t.program(a, full=True, log=lambda *_: None)
+        with tempfile.TemporaryDirectory() as d:
+            b = self.backup_of(d)
+            self.chip.mem[0x3000] = 0x000001  # the program page drifted; config + FSIGN unchanged
+            with self.target() as t:
+                t.program(b, full=False, log=lambda *_: None)
+        self.assert_chip_holds(a)
+        self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
+
+    def test_a_factory_fsign_in_the_hex_is_accepted_and_not_written(self):
+        self.chip.calls.clear()
+        with self.target() as t:
+            t.program(image(extra={FSIGN: ops_ck.FSIGN_FACTORY}), full=True, log=lambda *_: None)
+        self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
+        for bad in ({FSIGN: 0xFF7FFE}, {FSIGN + 2: 0x000000}):
+            with self.subTest(extra=bad), self.target() as t, self.assertRaises(Gen4Error):
+                t.program(image(extra=bad), log=lambda *_: None)
+
+    def test_a_dual_partition_chip_is_refused_before_any_erase(self):
+        for btmode in (0x2, 0x1, 0x0):
+            for full, fboot_in_hex in ((True, True), (True, False), (False, False)):
+                with self.subTest(btmode=btmode, full=full, fboot_in_hex=fboot_in_hex):
+                    self.chip = FakeCk()
+                    self.chip.mem[FBOOT] = 0xFFFFFC | btmode
+                    h = image(fboot=0xFFFFFC | btmode)
+                    if not fboot_in_hex:
+                        for a in range(FBOOT * 2, FBOOT * 2 + 4):
+                            del h[a]
+                    with self.target() as t, self.assertRaises(Gen4Error) as cm:
+                        t.program(h, full=full, log=lambda *_: None)
+                    self.assertIn("dual-partition", str(cm.exception))
+                    done = [c[0] for c in self.chip.calls]
+                    self.assertNotIn("EraseChip", done)
+                    self.assertNotIn("EraseProgmemRange", done)
+                    self.assertNotIn("WriteProgmem", done)
+                    self.assertIn(0x1000, self.chip.mem)
+
+    def test_a_single_partition_chip_is_flashed_without_fboot_in_the_hex(self):
+        h = image()
+        for a in range(FBOOT * 2, FBOOT * 2 + 4):
+            del h[a]
+        with self.target() as t:
+            t.program(h, full=True, log=lambda *_: None)
+        self.assertEqual(self.chip.word(FBOOT), 0xFFFFFF)
+
+    def test_fboot_unknown_in_the_dfp_is_refused_and_absent_is_single(self):
+        for fboot, ok in ((None, False), ("absent", True)):
+            with self.subTest(fboot=fboot):
+                dev = {0xA065: dict(DEV[0xA065], fboot=fboot)}
+                self.chip = FakeCk()
+                with mock.patch.object(ops.packs, "load_devices", return_value=dev), self.target() as t:
+                    if ok:
+                        t.program(image(), full=True, log=lambda *_: None)
+                    else:
+                        with self.assertRaises(Gen4Error) as cm:
+                            t.program(image(), full=True, log=lambda *_: None)
+                        self.assertIn("cannot be confirmed", str(cm.exception))
+                        self.assertNotIn("EraseChip", [c[0] for c in self.chip.calls])
+
+    def test_fast_flash_refuses_a_bad_fsign_before_any_erase(self):
+        with self.target() as t:
+            t.program(image(), full=True, log=lambda *_: None)
+        self.chip.mem[FSIGN] = ops_ck.BLANK  # e.g. after a page erase of the config page
+        self.chip.calls.clear()
+        with self.target() as t, self.assertRaises(Gen4Error) as cm:
+            t.program(image(extra={0x2000: 0x00ABCD}), full=False, log=lambda *_: None)
+        self.assertIn("without --fast", str(cm.exception))
+        self.assertNotIn("EraseProgmemRange", [c[0] for c in self.chip.calls])
 
     def test_pack_unpack(self):
         self.assertEqual(ops_ck.pack([0x123456, 0xABCDEF]), bytes.fromhex("5634 12 ab efcd".replace(" ", "")))
@@ -244,6 +343,19 @@ class CkPacks(unittest.TestCase):
         for name in ("dsPIC33CK256MC005", "33CK64MC105", "dsPIC33CH512MP508", "PIC32CK2051SG01144", "garbage"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 packs.family_for(name)
+        try:
+            packs.load_scripts(packs.CK)
+        except (OSError, LookupError):
+            return  # without the tool pack only the prefix rules above apply
+        for name in ("dsPIC33CK9999MP710", "33AK512MPS5120", "dsPIC33AK512"):  # right prefix, no such part
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                packs.family_for(name)
+
+    def test_family_for_falls_back_to_the_prefix_without_a_tool_pack(self):
+        with mock.patch.object(packs, "load_scripts", side_effect=FileNotFoundError("no scripts.xml")):
+            self.assertIs(packs.family_for("dsPIC33CK9999MP710"), packs.CK)
+            with self.assertRaises(ValueError):
+                packs.family_for("dsPIC33CK64MC105")
 
     def test_family_for_takes_exactly_the_parts_whose_scripts_match(self):
         # every CK name family_for accepts has CK.ref's scripts, and every CK name it refuses does not
@@ -261,6 +373,29 @@ class CkPacks(unittest.TestCase):
             except ValueError:
                 return False
         self.assertEqual(sorted(p for p in every if takes(p)), sorted(identical))
+
+    def test_fboot_btmode_is_read_from_the_pic(self):
+        dcr = ('<edc:DCRDef edc:cname="FBOOT" edc:name="FBOOT" edc:_addr="0x801800">'
+               '<edc:DCRModeList><edc:DCRMode edc:id="DS.0">{first}'
+               '<edc:DCRFieldSemantic edc:cname="SINGLE" edc:when="(field &amp; 0x3) == 0x3"/>'
+               '<edc:DCRFieldSemantic edc:cname="DUAL" edc:when="(field &amp; 0x3) == 0x2"/>'
+               '</edc:DCRFieldDef></edc:DCRMode></edc:DCRModeList></edc:DCRDef>')
+        field = '<edc:DCRFieldDef edc:cname="BTMODE" edc:mask="0x3" edc:name="BTMODE" edc:nzwidth="0x2">'
+        self.assertEqual(packs._fboot(dcr.format(first=field)), {"pc": 0x801800, "mask": 0x3, "single": 0x3})
+        self.assertEqual(packs._fboot("<edc:PIC></edc:PIC>"), "absent")
+        # BTMODE not at bit 0 (something before it): not understood -> None (refused when flashing)
+        self.assertIsNone(packs._fboot(dcr.format(first='<edc:AdjustPoint edc:offset="2"/>' + field)))
+
+    def test_fboot_of_the_installed_dfps(self):
+        try:
+            d = packs.load_devices(packs.CK)
+        except OSError:
+            d = {}
+        ck1024 = d.get(0xA065)
+        if not ck1024:
+            self.skipTest("dsPIC33CK-MP DFP not installed")
+        self.assertEqual(ck1024["fboot"], {"pc": 0x801800, "mask": 0x3, "single": 0x3})
+        self.assertNotIn(None, [v.get("fboot") for v in d.values()], "a CK .PIC whose FBOOT is not understood")
 
     def test_devid_from_raw(self):
         self.assertEqual(packs.CK.devid_from_raw(0xA0650001), 0xA065)

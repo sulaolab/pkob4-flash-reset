@@ -17,6 +17,7 @@ USER_PACKS = os.path.join(os.path.expanduser("~"), ".mchp_packs", "Microchip")
 MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 CACHE = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "pkob4tool")
 DEVICES_SCHEMA = 2            # 1 = Code+Reset sectors only (no VectorSector); see load_devices()
+CK_DEVICES_SCHEMA = 1         # dsPIC33CK entries: + "fboot" (partition mode field, see _fboot)
 
 
 @dataclass(frozen=True)
@@ -59,8 +60,17 @@ def family_for(device):
     sent to the wrong chip.
 
     The name is matched without case and with or without "dsPIC" ("33AK512MPS512" is accepted, as the
-    --device guard accepts it). A name no family takes raises ValueError, so nothing is sent; that
-    includes the dsPIC33CK MC parts, whose EnterTMOD_LV / EraseChip differ from CK.ref's (see CK).
+    --device guard accepts it). It must be one of the parts the installed PKOB4 tool pack gives the
+    family's reference scripts to (load_scripts' `identical` list), so a mistyped or unsupported name --
+    including the dsPIC33CK MC parts, whose EnterTMOD_LV / EraseChip differ from CK.ref's -- raises
+    ValueError and nothing is sent. Only when the tool pack cannot be read is the prefix alone used
+    (the operation then fails on the missing pack anyway).
+
+    What this can NOT do: prove that the chip on the board is of that family. The only way to ask the
+    chip is EnterTMOD_LV + GetDeviceID, and those are already the family's scripts. So a dsPIC33CK name
+    on a dsPIC33AK board (or the reverse) sends the other family's ICSP entry; the Device ID check
+    after it then refuses the operation (the CK scripts on a dsPIC33AK512MPS512 board, 2026-12-07: DevID
+    0x0000, refused as a device mismatch, board released), but that is one observation, not a guarantee.
     """
     if not device:
         return None
@@ -75,6 +85,13 @@ def family_for(device):
     if fam is CK and re.match(r"33CK\d+MC", name):
         raise ValueError(f"--device {device}: dsPIC33CK MC parts are not supported (their PKOB4 scripts "
                          f"differ from {CK.ref}'s; only the CK MP/MPS/MPT parts are)")
+    try:
+        _, identical, _ = load_scripts(fam)
+    except (OSError, LookupError, ValueError):  # no / unreadable tool pack: reported by the operation itself
+        return fam
+    if "DSPIC" + name not in {p.upper() for p in identical}:
+        raise ValueError(f"--device {device}: not a {fam.prefix} part this tool supports (not among the "
+                         f"{len(identical)} parts with {fam.ref}'s scripts in the installed PKOB4 tool pack)")
     return fam
 
 
@@ -160,6 +177,29 @@ def _devid(tag_text):
     return ((v & mask) >> shift) & 0xFFFF
 
 
+def _fboot(pic_text):
+    """dsPIC33CK partition mode from the .PIC: {"pc", "mask", "single"} of the FBOOT register's BTMODE
+    field (CK1024MP710: PC 0x801800, mask 0x3, SINGLE when (field & 0x3) == 0x3; DUAL / DUALPROT /
+    DUALPRIV otherwise), "absent" for a part without FBOOT (single partition only, e.g. CK64MP105),
+    or None when the .PIC has an FBOOT this parser does not understand (then nothing is flashed)."""
+    m = re.search(r'<edc:DCRDef [^>]*edc:cname="FBOOT"[^>]*>(.*?)</edc:DCRDef>', pic_text, re.S)
+    if not m:
+        return "absent"
+    head = re.search(r'edc:_addr="(0x[0-9A-Fa-f]+)"', m.group(0)[:m.start(1) - m.start(0)])
+    mode = re.search(r"<edc:DCRMode [^>]*>(.*?)</edc:DCRMode>", m.group(1), re.S)
+    if not head or not mode:
+        return None
+    first = re.search(r"<edc:(\w+) ([^>]*)>", mode.group(1))  # BTMODE must be the first field (bit 0)
+    if not first or first.group(1) != "DCRFieldDef" or 'edc:cname="BTMODE"' not in first.group(2):
+        return None
+    mask = int(re.search(r'edc:mask="(0x[0-9A-Fa-f]+)"', first.group(2)).group(1), 16)
+    single = re.search(r'edc:cname="SINGLE"[^>]*edc:when="\(field &amp; (0x[0-9A-Fa-f]+)\) == (0x[0-9A-Fa-f]+)"',
+                       mode.group(1))
+    if not single or int(single.group(1), 16) != mask:
+        return None
+    return {"pc": int(head.group(1), 16), "mask": mask, "single": int(single.group(2), 16)}
+
+
 def load_devices(family=AK):
     """{devid: {name, code: [(lo, hi)], config: [(lo, hi)]}} from the newest DFPs of `family`.
 
@@ -179,7 +219,10 @@ def load_devices(family=AK):
     key = "_".join(f"{f}-{os.path.basename(p)}" for f, p in sorted(dfps.items())) or family.prefix
     # The schema version is part of the name so a cache written by an older layout (no VectorSector) is
     # never read back: bump it whenever what is extracted below changes.
-    cache = os.path.join(CACHE, f"devices_v{DEVICES_SCHEMA}_{key}.json")
+    # dsPIC33CK entries also carry "fboot" (see _fboot), so their cache has its own schema suffix and the
+    # dsPIC33AK cache keeps its name.
+    ck = "" if family is AK else f"ck{CK_DEVICES_SCHEMA}"
+    cache = os.path.join(CACHE, f"devices_v{DEVICES_SCHEMA}{ck}_{key}.json")
     if os.path.exists(cache):
         with open(cache, encoding="utf-8") as fh:
             return {int(k): v for k, v in json.load(fh).items()}
@@ -201,6 +244,8 @@ def load_devices(family=AK):
                 "config": rng(family.config_tag),
                 "dfp": d,
             }
+            if family is CK:
+                out[_devid(m.group(0))]["fboot"] = _fboot(t)
     with open(cache, "w", encoding="utf-8") as fh:
         json.dump({str(k): v for k, v in out.items()}, fh, indent=1)
     return out

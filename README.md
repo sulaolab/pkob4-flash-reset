@@ -56,7 +56,8 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `flash_pkob4`: omit it and the detected device is printed (`target dsPIC33AK512MPS512 (...; auto-detected from the Device ID)`).
   Give it (`dsPIC33AK512MPS512` or `33AK512MPS512`, any case) as a **guard**: if the Device ID names another chip the flash is
   refused (exit 3) before anything is erased, and the target is released so the old image keeps running. Use it to stop an image
-  built for one chip from going onto a swapped DIM.
+  built for one chip from going onto a swapped DIM. A name that is not a supported part of the installed tool pack (a typo) is
+  refused with exit 1 before the PKOB4 is opened.
 - `read_udid_pkob4`: the same optional guard.
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
@@ -66,12 +67,25 @@ Even `EnterTMOD_LV` and `GetDeviceID` are family scripts, so the family must be 
 the target. It is taken from the `--device` **name**: `dsPIC33AK...` / `33AK...` = dsPIC33AK, `dsPIC33CK...` / `33CK...` =
 dsPIC33CK, any case; no `--device` = dsPIC33AK (as before). Within the family the chip is still identified from its Device ID,
 and a `--device` naming another chip of the family is refused as for dsPIC33AK.
-- Supported: the 84 dsPIC33CK MP / MPS / MPT parts whose PKOB4 scripts are identical to dsPIC33CK1024MP710's.
-  The dsPIC33CK **MC** parts (different `EnterTMOD_LV` / `EraseChip`) and any non-AK/CK name are refused with exit 1
-  before the PKOB4 is opened. (The EV08P02A, dsPIC33CK256MC005, is an nEDBG board anyway.)
-- `flash_pkob4`: single partition only. A dual-partition image (data at PC >= 0x400000), an FBOOT different from the chip's,
-  or a HEX that writes FSIGN is refused before anything is erased. The full flash uses EraseChip(0), which puts FSIGN back;
-  `--fast` page-erases program pages only and refuses when the config words differ. `--debug` is dsPIC33AK only.
+- `--device` must name a part of the installed PKOB4 tool pack that has the family's reference scripts (dsPIC33AK: the 150
+  parts with dsPIC33AK512MPS512's; dsPIC33CK: the 84 MP / MPS / MPT parts with dsPIC33CK1024MP710's). Any other name -- a typo,
+  a part that does not exist, the dsPIC33CK **MC** parts (different `EnterTMOD_LV` / `EraseChip`), a non-AK/CK part -- is
+  refused with exit 1 before the PKOB4 is opened. Only if the tool pack cannot be read is the prefix alone used (the
+  operation then fails on the missing pack, exit 2). (The EV08P02A, dsPIC33CK256MC005, is an nEDBG board anyway.)
+- **Limit:** the name cannot prove the chip's family before the first ICSP script, because asking the chip
+  (`EnterTMOD_LV` + `GetDeviceID`) already uses the named family's scripts. A dsPIC33CK name on a dsPIC33AK board (or the reverse)
+  sends the other family's ICSP entry; the Device ID check after it then refuses (measured once, CK scripts on a
+  dsPIC33AK512MPS512 board: Device ID 0x0000, exit 3, board released and fine afterwards) -- an observation, not a guarantee.
+- `flash_pkob4`: **single-partition chips only.** Single or dual partition is the application's choice; this tool only knows the
+  single-partition memory map (config words and FSIGN at the top of flash). So before anything is erased it reads the chip's
+  FBOOT and refuses a chip in a dual-partition mode (BTMODE != SINGLE; the field and its SINGLE value are read from the DFP,
+  a part without FBOOT has one partition), even when the HEX has no FBOOT. Also refused before any erase: a HEX whose FBOOT
+  differs from the chip's (changing the mode would need WriteFBOOT), a dual-partition image (data at PC >= 0x400000), and a
+  HEX whose FSIGN double-word is not blank / factory.
+- FSIGN (the hidden ROM boot flag, PC 0xAFF14 on the CK1024): the full flash uses EraseChip(0), which puts it back to 0xFF7FFF,
+  and reads it back after programming. A factory FSIGN in the HEX (as `--backup-before` saves it) is accepted and never written,
+  so a backup flashes back as it is. `--fast` page-erases program pages only, refuses when the config words differ, and refuses
+  a chip whose FSIGN is not factory (a page erase cannot repair it: flash without `--fast`). `--debug` is dsPIC33AK only.
 - `read_udid_pkob4`: prints the 5 UDID words. `reset_pkob4 --list --probe --device <CK part>` probes CK boards.
 
 ## Debugger (prototype): `pkob4_cli.py dbg`
