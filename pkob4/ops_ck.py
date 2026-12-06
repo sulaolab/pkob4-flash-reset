@@ -1,4 +1,5 @@
 """dsPIC33CK through a PKOB4: the same ICSP session as ops.Target, with dsPIC33CK memory.
+EXPERIMENTAL: tested against a fake chip only, until it has been verified on a dsPIC33CK board.
 
 What differs from dsPIC33AK (learned on ck-ev97 = dsPIC33CK1024MP710, 2026-12-01 / 12-02):
 - Addresses are PC units (HEX byte address / 2). One instruction = 24 bits, 4 HEX bytes (the 4th,
@@ -178,8 +179,11 @@ class CkTarget(ops.Target):
         return n
 
     def verify(self, h):
-        """[(PC, want, got)] for every HEX instruction the chip does not hold."""
+        """[(PC, want, got)] for every HEX instruction the chip does not hold. The FSIGN word itself is
+        left out: classify() allows it blank or factory and never writes it, and program() checks it with
+        its own read-back (must be factory). Its double-word neighbour is verified as usual."""
         words = hex_words(h)
+        words.pop(self.regions()[1][0] + FSIGN_OFF, None)
         bad = []
         for lo, n in _word_runs(sorted(words)):
             got = self.read_words(lo, n)

@@ -235,14 +235,57 @@ class CkFamily(unittest.TestCase):
         self.assert_chip_holds(a)
         self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
 
-    def test_a_factory_fsign_in_the_hex_is_accepted_and_not_written(self):
+    FSIGN_CASES = (("absent", None, True), ("blank", {FSIGN: ops_ck.BLANK}, True),
+                   ("factory", {FSIGN: ops_ck.FSIGN_FACTORY}, True), ("abnormal", {FSIGN: 0xFF7FFE}, False),
+                   ("abnormal zero", {FSIGN: 0x000000}, False), ("neighbour set", {FSIGN + 2: 0x000000}, False))
+
+    def check_fsign_case(self, extra, ok, full):
+        self.chip = FakeCk()
+        if not full:  # --fast needs the chip's config words to match already
+            with self.target() as t:
+                t.program(image(), full=True, log=lambda *_: None)
         self.chip.calls.clear()
+        h = image(extra=extra)
+        if ok:
+            with self.target() as t:
+                t.program(h, full=full, log=lambda *_: None)  # verify PASS, FSIGN read back factory
+            self.assert_chip_holds(image())
+            self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
+            self.assertNotIn(("WriteProgmem", FSIGN), self.chip.calls)
+        else:
+            with self.target() as t, self.assertRaises(Gen4Error) as cm:
+                t.program(h, full=full, log=lambda *_: None)
+            self.assertIn("FSIGN", str(cm.exception))
+            done = [c[0] for c in self.chip.calls]
+            for op in ("EraseChip", "EraseProgmemRange", "WriteProgmem"):
+                self.assertNotIn(op, done)
+
+    def test_fsign_in_the_hex_full_flash(self):
+        for name, extra, ok in self.FSIGN_CASES:
+            with self.subTest(fsign=name):
+                self.check_fsign_case(extra, ok, full=True)
+
+    def test_fsign_in_the_hex_fast_flash(self):
+        for name, extra, ok in self.FSIGN_CASES:
+            with self.subTest(fsign=name):
+                self.check_fsign_case(extra, ok, full=False)
+
+    def test_the_fsign_neighbour_word_is_still_verified(self):
         with self.target() as t:
-            t.program(image(extra={FSIGN: ops_ck.FSIGN_FACTORY}), full=True, log=lambda *_: None)
-        self.assertEqual(self.chip.word(FSIGN), ops_ck.FSIGN_FACTORY)
-        for bad in ({FSIGN: 0xFF7FFE}, {FSIGN + 2: 0x000000}):
-            with self.subTest(extra=bad), self.target() as t, self.assertRaises(Gen4Error):
-                t.program(image(extra=bad), log=lambda *_: None)
+            t.program(image(), full=True, log=lambda *_: None)
+        self.chip.mem[FSIGN + 2] = 0x000000  # corrupt on the chip; --fast does not erase the config page
+        with self.target() as t, self.assertRaises(Gen4Error) as cm:
+            t.program(image(extra={FSIGN: ops_ck.FSIGN_FACTORY, FSIGN + 2: ops_ck.BLANK}), full=False,
+                      log=lambda *_: None)
+        self.assertIn(f"0x{FSIGN + 2:06X}", str(cm.exception))
+
+    def test_verify_skips_only_the_fsign_word(self):
+        with self.target() as t:
+            t.program(image(), full=True, log=lambda *_: None)
+            h = image(extra={FSIGN: ops_ck.BLANK, FSIGN + 2: ops_ck.BLANK})
+            self.assertEqual(t.verify(h), [])  # chip FSIGN is factory, HEX says blank: not a mismatch
+            self.chip.mem[FSIGN + 2] = 0x000001
+            self.assertEqual([pc for pc, _, _ in t.verify(h)], [FSIGN + 2])
 
     def test_a_dual_partition_chip_is_refused_before_any_erase(self):
         for btmode in (0x2, 0x1, 0x0):

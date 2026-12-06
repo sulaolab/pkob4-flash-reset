@@ -28,7 +28,7 @@ build output -> flash -> reset by PKOB4 serial.
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
 `--device` is optional for dsPIC33AK: the chip is always identified from its Device ID (see "Device type" below).
-**dsPIC33CK needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
+**dsPIC33CK (experimental) needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
 Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device`.
 Any other option is refused (exit 1, nothing is done) -- including the removed Java options `--check-java --shutdown-boost --clean-java`, so an old caller fails loudly instead of resetting a board.
 Abbreviations are refused too (`--verb` for `--verbose`, `--fas` for `--fast`): spell every option out.
@@ -62,7 +62,10 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
 
-## dsPIC33CK (flash / UDID / probe; not yet verified on hardware)
+## dsPIC33CK (flash / UDID / probe) -- EXPERIMENTAL
+**Experimental until it has been verified on a dsPIC33CK board** (config page erase / write / read-back, boot after a flash).
+Everything below is tested against a fake chip only; do not treat dsPIC33CK as supported yet.
+
 Even `EnterTMOD_LV` and `GetDeviceID` are family scripts, so the family must be known before the first byte goes to
 the target. It is taken from the `--device` **name**: `dsPIC33AK...` / `33AK...` = dsPIC33AK, `dsPIC33CK...` / `33CK...` =
 dsPIC33CK, any case; no `--device` = dsPIC33AK (as before). Within the family the chip is still identified from its Device ID,
@@ -83,8 +86,9 @@ and a `--device` naming another chip of the family is refused as for dsPIC33AK.
   differs from the chip's (changing the mode would need WriteFBOOT), a dual-partition image (data at PC >= 0x400000), and a
   HEX whose FSIGN double-word is not blank / factory.
 - FSIGN (the hidden ROM boot flag, PC 0xAFF14 on the CK1024): the full flash uses EraseChip(0), which puts it back to 0xFF7FFF,
-  and reads it back after programming. A factory FSIGN in the HEX (as `--backup-before` saves it) is accepted and never written,
-  so a backup flashes back as it is. `--fast` page-erases program pages only, refuses when the config words differ, and refuses
+  and reads it back after programming. FSIGN in the HEX may be absent, blank or factory (as `--backup-before` saves it): it is
+  never written and left out of the HEX verify (its own read-back must give 0xFF7FFF), so a backup flashes back as it is; any
+  other value, or a non-blank word next to it in the same double-word, is refused. That neighbour word is verified as usual. `--fast` page-erases program pages only, refuses when the config words differ, and refuses
   a chip whose FSIGN is not factory (a page erase cannot repair it: flash without `--fast`). `--debug` is dsPIC33AK only.
 - `read_udid_pkob4`: prints the 5 UDID words. `reset_pkob4 --list --probe --device <CK part>` probes CK boards.
 
