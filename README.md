@@ -92,7 +92,11 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 
 ## Behaviour
 - Every operation that touches the target **resets it** (ICSP entry holds MCLR).
-- `flash` default = chip erase + program memory + configuration words + full verify (what `mdb program` did);
+- `flash` default = chip erase + program memory + configuration words + full verify (what `mdb program` did).
+  As `mdb` does, it erases the chip twice with a reset (leave and re-enter ICSP) in between. It then writes the
+  FBTSEQ boot-sequence words (0x7F48D0, then 0x7F40D0) one at a time, with a reset after each. Without those resets,
+  a chip that already had FBTSEQ programmed ignores the new FBTSEQ write (verify FAIL at 0x7F40D0).
+  After a successful `flash`,
   the target is left **held in reset** unless `--reset-after-flash`. `--fast` erases only the pages the HEX touches
   and refuses if the configuration words on the chip differ from the HEX.
 - Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
