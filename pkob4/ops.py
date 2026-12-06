@@ -13,6 +13,9 @@ from .gen4 import OP_MCLR_HIGH, OP_MCLR_LOW, Gen4Error, Pkob4, ReleaseError
 PAGE, ROW, QW = 0x1000, 0x200, 0x10
 UDID_ADDR = 0x7F2BE0
 PART2 = 0xC00000            # dual-partition alias region (not read in backup)
+# The boot-sequence words of partition 2 and 1, in the order MDB writes them. A single-partition
+# build can carry them too (the hal-starter hex has FE in both).
+FBTSEQ = (0x7F48D0, 0x7F40D0)
 
 
 class Target:
@@ -80,6 +83,12 @@ class Target:
             except Exception as e:  # noqa: BLE001
                 self.leave_error = self.leave_error or ReleaseError(
                     f"{what} failed ({e}): the target may be stuck in reset -- replug / power-cycle the board")
+
+    def reenter(self):
+        """Leave and re-enter ICSP (a target reset in between), as MDB does inside its Program. The target
+        stays in ICSP the whole time: a failure here is left to __exit__, which leaves ICSP as usual."""
+        self.pk.script("ExitTMOD", self.scr["ExitTMOD"])
+        self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
 
     def __exit__(self, et, ev, tb):
         if ev is None:
@@ -179,6 +188,12 @@ class Target:
         pages = sorted({p for s, e in prog_segs for p in range(s & ~(PAGE - 1), e, PAGE)})
         t = time.perf_counter()
         if full:
+            # MDB's Program, production and debug alike (captured on dsPIC33AK512, 2026-12-06): EraseChip, a
+            # reset (leave + re-enter ICSP), EraseChip again, then each FBTSEQ word on its own with a reset
+            # after it. Without those resets an FBTSEQ write onto a chip whose FBTSEQ was programmed before
+            # is silently ignored: verify FAIL at 0x7F40D0 (hex FE, target FF), and the next flash passes.
+            self.pk.script("EraseChip", self.scr["EraseChip"])
+            self.reenter()
             self.pk.script("EraseChip", self.scr["EraseChip"])
             # EraseChip leaves some config pages unwritable although they read back blank (AK128:
             # 0x7F4000 / 0x7F4800 quad-words silently stay 0xFF). Erasing them page-wise makes them take
@@ -198,6 +213,12 @@ class Target:
                 raise Gen4Error(f"erase check failed at 0x{lo:06X}")
         log(f"erase {'chip' if full else f'{len(pages)} pages'} {time.perf_counter() - t:.1f}s")
         t = time.perf_counter()
+        seq = [q for q in FBTSEQ if q in cfg_quads] if full else []
+        for q in seq:
+            self.pk.download("WriteProgmemWords", self.scr["WriteProgmemWords"], struct.pack("<II", q, QW), cfg_quads[q])
+            self.reenter()
+            if self.read(q, QW) != cfg_quads[q]:
+                raise Gen4Error(f"FBTSEQ write at 0x{q:06X} did not take (read back {self.read(q, QW).hex()})")
         for s, e in prog_segs:
             lo, hi = s & ~(ROW - 1), (e + ROW - 1) & ~(ROW - 1)
             data = bytes(h.tobinarray(start=lo, end=hi - 1))
@@ -206,6 +227,8 @@ class Target:
                 self.pk.download("WriteProgmem", self.scr["WriteProgmem"], struct.pack("<II", lo + off, len(blk)), blk)
         if full:
             for q, d in cfg_quads.items():
+                if q in seq:
+                    continue
                 self.pk.download("WriteProgmemWords", self.scr["WriteProgmemWords"], struct.pack("<II", q, QW), d)
         log(f"write {sum(e - s for s, e in prog_segs)} B + {len(cfg_quads) if full else 0} config quad-words "
             f"{time.perf_counter() - t:.1f}s")
