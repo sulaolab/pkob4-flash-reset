@@ -27,7 +27,8 @@ build output -> flash -> reset by PKOB4 serial.
 .\reset_pkob4.cmd --list --probe --serial <SN>[,<SN>]   # identify by Device ID (RESETS those boards)
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
-`--device` is optional everywhere: the chip is always identified from its Device ID (see "Device type" below).
+`--device` is optional for dsPIC33AK: the chip is always identified from its Device ID (see "Device type" below).
+**dsPIC33CK needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
 Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device`.
 Any other option is refused (exit 1, nothing is done) -- including the removed Java options `--check-java --shutdown-boost --clean-java`, so an old caller fails loudly instead of resetting a board.
 Abbreviations are refused too (`--verb` for `--verbose`, `--fas` for `--fast`): spell every option out.
@@ -59,6 +60,19 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `read_udid_pkob4`: the same optional guard.
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
+
+## dsPIC33CK (flash / UDID / probe; not yet verified on hardware)
+Even `EnterTMOD_LV` and `GetDeviceID` are family scripts, so the family must be known before the first byte goes to
+the target. It is taken from the `--device` **name**: `dsPIC33AK...` / `33AK...` = dsPIC33AK, `dsPIC33CK...` / `33CK...` =
+dsPIC33CK, any case; no `--device` = dsPIC33AK (as before). Within the family the chip is still identified from its Device ID,
+and a `--device` naming another chip of the family is refused as for dsPIC33AK.
+- Supported: the 84 dsPIC33CK MP / MPS / MPT parts whose PKOB4 scripts are identical to dsPIC33CK1024MP710's.
+  The dsPIC33CK **MC** parts (different `EnterTMOD_LV` / `EraseChip`) and any non-AK/CK name are refused with exit 1
+  before the PKOB4 is opened. (The EV08P02A, dsPIC33CK256MC005, is an nEDBG board anyway.)
+- `flash_pkob4`: single partition only. A dual-partition image (data at PC >= 0x400000), an FBOOT different from the chip's,
+  or a HEX that writes FSIGN is refused before anything is erased. The full flash uses EraseChip(0), which puts FSIGN back;
+  `--fast` page-erases program pages only and refuses when the config words differ. `--debug` is dsPIC33AK only.
+- `read_udid_pkob4`: prints the 5 UDID words. `reset_pkob4 --list --probe --device <CK part>` probes CK boards.
 
 ## Debugger (prototype): `pkob4_cli.py dbg`
 Stop the running chip and read or write its SFRs and RAM, without `mdb` or Java. Only dsPIC33AK. It was verified on a dsPIC33AK512MPS512

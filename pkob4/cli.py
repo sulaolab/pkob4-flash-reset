@@ -4,6 +4,9 @@
   reset_pkob4      --serial SN | --list [--probe --serial SN[,SN] | --probe-all]   (--device accepted, not checked)
   read_udid_pkob4  --serial SN [--device D]
   pkob4_cli.py dbg --serial SN ACTION [ACTION ...]   (prototype debugger, see dbg_main)
+The chip family (dsPIC33AK / dsPIC33CK) is chosen from --device before the target is touched
+(packs.family_for); within the family the chip is identified from its Device ID. dsPIC33CK: flash
+(single partition), UDID (5 words) and --probe; --debug is dsPIC33AK only.
 Accepted for compatibility and ignored: --timeout --warm-timeout --cold-timeout --reset-device.
 Any other option -- including the removed Java ones (--check-java --shutdown-boost --clean-java) -- is an
 error (exit 1) and nothing is done. So is an abbreviation of a real option (--verb, --fas): every
@@ -73,8 +76,8 @@ def _common(ap):
         ap.add_argument(legacy, help=argparse.SUPPRESS)
 
 
-def _list(probe=False, only=None, probe_all=False):
-    from . import ops
+def _list(probe=False, only=None, probe_all=False, device=None):
+    from . import ops, packs
     from .gen4 import ReleaseError, list_serials
     sns = list_serials()
     if not sns:
@@ -100,12 +103,17 @@ def _list(probe=False, only=None, probe_all=False):
         print("--probe resets each probed board: name them with --serial SN[,SN...] "
               "(or pass --probe-all if you are sure no board is in use)", file=sys.stderr)
         return USAGE_ERR
+    try:  # refused before any board is touched: a wrong family's EnterTMOD_LV goes to every probed chip
+        family = packs.family_for(device)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return USAGE_ERR
     print(f"Probing PKOB4: {len(sns)}  (by Device ID -- this resets each probed board)")
     ok = stuck = 0
     for s in sns:
         try:
             with ops.open_tool(s) as pk:
-                t = ops.Target(pk)
+                t = ops.make_target(pk, family)
                 with t:
                     print(f"  {s}   {t.name}   Device Id 0x{t.devid:04x}")
                 if t.leave_error:  # known only once the `with` has left ICSP
@@ -151,6 +159,16 @@ def _run(tag, a, body):
     return rc
 
 
+def _family(ap, a):
+    """The chip family for --device (argparse error, exit 1, for a name no family takes); dsPIC33AK
+    when --device is omitted, as before dsPIC33CK was supported."""
+    from . import packs
+    try:
+        return packs.family_for(a.device) or packs.AK
+    except ValueError as e:
+        ap.error(str(e))
+
+
 def _check_device(t, a):
     """--device is an opt-in guard (flash, read_udid): the chip is always identified from its Device
     ID, and a --device that names another chip refuses to go on. Returns how the device is known."""
@@ -186,6 +204,10 @@ def flash_main(argv):
     if a.debug and (a.reset_after_flash or a.fast):
         ap.error("--debug cannot be combined with --reset-after-flash (a reset parks a BKBUG=0 image) or --fast "
                  "(the chip's FICD would have to match already)")
+    from . import packs
+    family = _family(ap, a)
+    if a.debug and family is not packs.AK:
+        ap.error(f"--debug is dsPIC33AK only (--device {a.device} is a {family.prefix})")
     if not os.path.isfile(a.hex):
         print(f"HEX file not found: {a.hex}", file=sys.stderr)
         return NOT_FOUND
@@ -203,7 +225,7 @@ def flash_main(argv):
     def body():
         nonlocal h
         with ops.open_tool(a.serial) as pk:
-            t = ops.Target(pk, release=a.reset_after_flash)
+            t = ops.make_target(pk, family, release=a.reset_after_flash)
             d = None
             with t:
                 try:  # every refusal here comes BEFORE any flash erase or write
@@ -277,7 +299,7 @@ def reset_main(argv):
     a = ap.parse_args(argv)
     a.retry = 1 if a.retry is None else a.retry
     if a.list:
-        return _list(a.probe, a.serial, a.probe_all)
+        return _list(a.probe, a.serial, a.probe_all, a.device)  # --device picks the probe family
     if not a.serial:
         ap.error("--serial is required")
     if a.dry_run:
@@ -313,10 +335,11 @@ def udid_main(argv):
         return 0
     from . import ops
     out = {}
+    family = _family(ap, a)
 
     def body():
         with ops.open_tool(a.serial) as pk:
-            t = ops.Target(pk)
+            t = ops.make_target(pk, family)
             with t:
                 _check_device(t, a)
                 out["w"], out["name"], out["devid"] = t.udid(), t.name, t.devid
@@ -328,9 +351,14 @@ def udid_main(argv):
     rc = _run("udid", a, body) if a.verbose else _quiet(body, a)
     if rc in (0, LEAVE_FAILED) and out:
         w = out["w"]
-        for i, x in enumerate(w, 1):
-            print(f"UDID{i}={x:08X}")
-        print(f"UDID128={w[3]:08X}{w[2]:08X}{w[1]:08X}{w[0]:08X}")
+        if len(w) == 4:  # dsPIC33AK: 4 x 32 bit
+            for i, x in enumerate(w, 1):
+                print(f"UDID{i}={x:08X}")
+            print(f"UDID128={w[3]:08X}{w[2]:08X}{w[1]:08X}{w[0]:08X}")
+        else:  # dsPIC33CK: 5 x 24 bit (PC 0x801200..0x801208)
+            for i, x in enumerate(w, 1):
+                print(f"UDID{i}={x:06X}")
+            print(f"UDID{24 * len(w)}={''.join(f'{x:06X}' for x in reversed(w))}")
         print(f"Serial: {a.serial}")
         print(f"Device: {out['name']} (Device Id 0x{out['devid']:04X})")
     return rc

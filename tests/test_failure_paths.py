@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import usb.core  # noqa: E402
 from intelhex import IntelHex  # noqa: E402
 
-from pkob4 import cli, gen4, ops  # noqa: E402
+from pkob4 import cli, gen4, ops, packs  # noqa: E402
 from pkob4.gen4 import Gen4Error, ReleaseError  # noqa: E402
 
 NAMES = ("SetSpeedFromDevice", "EnterTMOD_LV", "ExitTMOD", "GetDeviceID", "ReadProgmem",
@@ -390,6 +390,33 @@ class ExitCodes(Base):
 
     def test_probe_clean_release_is_still_0(self):
         self.assertEqual(self.probe({"A": FakePk()}, "A")[0], 0)
+
+    def test_probe_device_picks_the_family_and_a_refused_name_touches_no_board(self):
+        def run(dev):
+            with mock.patch("pkob4.gen4.list_serials", return_value=["A"]), \
+                    mock.patch.object(ops, "open_tool") as op, \
+                    mock.patch.object(ops, "make_target", side_effect=RuntimeError("stop")) as mt:
+                rc = self.run_cli(cli.reset_main, ["--list", "--probe", "--serial", "A", "--device", dev])[0]
+            return rc, op, mt
+        rc, op, mt = run("dsPIC33CK256MC005")
+        self.assertEqual(rc, 1)
+        op.assert_not_called()
+        rc, op, mt = run("dsPIC33CK1024MP710")
+        self.assertIs(mt.call_args.args[1], packs.CK)
+
+    def test_flash_with_a_refused_device_is_1_before_the_tool_is_opened(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".hex", delete=False) as fh:
+            fh.write(":00000001FF\n")
+        try:
+            for dev in ("dsPIC33CK64MC105", "dsPIC33CH512MP508"):
+                with self.subTest(device=dev), mock.patch.object(ops, "open_tool") as op, \
+                        mock.patch.object(cli, "_deps"):
+                    rc, _, err = self.run_cli(cli.main, ["flash", "--serial", "S", "--hex", fh.name, "--device", dev])
+                    self.assertEqual(rc, 1, err)
+                    self.assertIn(dev, err)
+                    op.assert_not_called()
+        finally:
+            os.unlink(fh.name)
 
     def test_negative_or_non_numeric_retry_is_1_for_every_tool(self):  # review round 2, P2-4
         hexf = self.tmp_hex()
