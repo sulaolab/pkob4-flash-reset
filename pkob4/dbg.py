@@ -1,4 +1,5 @@
-"""Java-free debugger for dsPIC33AK through a PKOB4 (prototype): attach / halt / run / pc / peek / poke / regs / detach.
+"""Java-free debugger for dsPIC33AK through a PKOB4 (prototype): attach / halt / run / until / step / pc / peek / poke /
+regs / detach.
 
 Replays the GEN4 sequence MPLAB `mdb` v6.35 sends for a debug session. It was captured with JDWP on a
 dsPIC33AK512MPS512 Curiosity board on 2026-12-06, and every reply layout below was read back on the same board:
@@ -8,6 +9,11 @@ dsPIC33AK512MPS512 Curiosity board on 2026-12-06, and every reply layout below w
           -> GetVersionDE -> WritePeripheralFreeze. The target is then HALTED at its reset vector.
   run     debug-module set-up writes (0x2E10 / 0x2E24 / 0x2E6C, MDB's constants: no breakpoints) ->
           WritePeripheralFreeze -> GetPC -> Run
+  until   the same with up to 5 hardware breakpoints in the 0x2E24 block, then poll until halted. The block
+          layout is what the MPLAB X IDE v6.35 GUI wrote (JDWP capture, 2026-12-06 14:18, ak-curio-164), see
+          run_set_up(). MDB's `break` wrote 0x2E10 = 0x2402 instead of 0x24C2 and never halted -- the PKOB4 then
+          hung on Halt, under MDB and here alike; the IDE's values halt on the breakpoint.
+  step    SingleStep (one instruction) -> GetPC, as the IDE does
   halt    Halt -> GetHaltStatus
   detach  run (if halted) and end. The image keeps running under the DE. A reset does NOT restart it: with
           FICD.BKBUG=0, which debugging needs (attach refuses BKBUG=1), the CPU then waits at its reset vector
@@ -21,7 +27,8 @@ Nothing Microchip-authored is shipped: the scripts come from the installed PKOB4
 its firmware/ directory (the only RIDE_*.hex that starts at the test zone), and the peripheral-freeze list
 is built from the device's .PIC <edc:FreezeBit> entries (byte-identical to what MDB sends).
 
-Out of scope (SPEC_debugger_ak): breakpoints, single step, symbols, dsPIC33CK, PIC32CK.
+Out of scope (SPEC_debugger_ak): software breakpoints, data breakpoints, source-line step / step over, symbols,
+dsPIC33CK, PIC32CK.
 """
 import glob
 import json
@@ -36,15 +43,34 @@ from . import ops, packs
 from .gen4 import Gen4Error, ReleaseError
 
 SCRIPTS = ("EnterDebugMode", "GetVersionDE", "GetPC", "Run", "Halt", "GetHaltStatus",
-           "ReadRAM", "WriteRAM", "WritePeripheralFreeze", "EraseTestmemRange")
-SCHEMA = 1                    # bump when what _extract() keeps changes (it is part of the cache name)
+           "ReadRAM", "WriteRAM", "WritePeripheralFreeze", "EraseTestmemRange", "SingleStep")
+SCHEMA = 2                    # bump when what _extract() keeps changes (it is part of the cache name)
 TEST_ZONE = 0x7F0000
 HALTED, RUNNING = 0xAAAAAAAA, 0x55555555
 REGS_ADDR, REGS_LEN = 0x7BFE20, 0xE8   # the DE's register cache, read by MDB after every halt
-# What MDB v6.35 writes to the debug module before every Run (5 hardware breakpoints, all off).
-PRE_RUN = ((0x2E10, struct.pack("<I", 0x24C2)),
-           (0x2E24, bytes(8) + b"\x30" * 5 + bytes(23) + b"\x0c\x0c" + bytes(14)),
-           (0x2E6C, (bytes.fromhex("03300000") + bytes(24)) * 5))
+HW_BREAKS = 5                 # <edc:Breakpoints edc:hwbpcount="5"> in the .PIC
+BP_OFF, BP_ON = 0x30, 0x04    # per-breakpoint control byte (IDE: 0x04 = user breakpoint; 0x00 = its temporary one)
+REGS = {0x40: "SR", 0xE0: "FCR"}   # DE register-cache words after W0-W15, matched against MDB on 2026-12-06
+
+
+def run_set_up(breaks=()):
+    """The debug-module writes before every Run: ((addr, bytes), ...). With no breakpoints this is byte-identical
+    to MDB v6.35. 0x2E24 block (52 B): byte 0 = mask of the armed breakpoints, bytes 8+i = control of breakpoint
+    i (BP_OFF / BP_ON), u32 at 16+4*i = its address, bytes 36-37 = 0x0C 0x0C. 0x2E10 is rewritten to 0x24C2 every
+    time; bit 14 (0x4000) reads back set after any halt (breakpoint or Halt) and this write clears it."""
+    if len(breaks) > HW_BREAKS:
+        raise ValueError(f"at most {HW_BREAKS} hardware breakpoints")
+    blk = bytearray(8) + bytes([BP_OFF] * HW_BREAKS) + bytearray(23) + b"\x0c\x0c" + bytearray(14)
+    for i, addr in enumerate(breaks):
+        blk[0] |= 1 << i
+        blk[8 + i] = BP_ON
+        struct.pack_into("<I", blk, 16 + 4 * i, addr)
+    return ((0x2E10, struct.pack("<I", 0x24C2)),
+            (0x2E24, bytes(blk)),
+            (0x2E6C, (bytes.fromhex("03300000") + bytes(24)) * 5))
+
+
+PRE_RUN = run_set_up()
 POLL_S = 1.0
 
 
@@ -313,13 +339,42 @@ class Debugger:
     def run(self):
         if self.state() == "running":
             return
-        for addr, data in PRE_RUN:
+        self._start(())
+        self._wait("running")
+
+    def _start(self, breaks):
+        for addr, data in run_set_up(breaks):
             self.poke(addr, data)
         self.pk.download("WritePeripheralFreeze", self.scr["WritePeripheralFreeze"], b"",
                          freeze_list(_load_session(self.pk.serial)["device"]))
         self._value("GetPC")
         self._cmd("Run")
-        self._wait("running")
+
+    def until(self, breaks, timeout=5.0):
+        """Run from a halt with hardware breakpoints at `breaks` (1..5 program addresses) and wait until the
+        target halts; return the PC. The breakpoints are gone after this call (the next run writes none). If no
+        breakpoint is hit within `timeout` s the target is halted and Gen4Error says where it stopped."""
+        if not breaks:
+            raise ValueError("until: give at least one address")
+        self._halted("until")
+        self._start(tuple(breaks))
+        t = time.monotonic() + timeout
+        while self.state() != "halted":
+            if time.monotonic() > t:
+                self._cmd("Halt")
+                self._wait("halted")
+                raise Gen4Error(f"no breakpoint hit within {timeout:g} s; halted at PC 0x{self.pc():08X}")
+            time.sleep(0.02)
+        return self.pc()
+
+    def step(self, n=1):
+        """n single instruction steps from a halt; returns the PC after each."""
+        self._halted("step")
+        out = []
+        for _ in range(n):
+            self._cmd("SingleStep")
+            out.append(self._value("GetPC"))
+        return out
 
     def pc(self):
         self._halted("pc")
@@ -335,9 +390,11 @@ class Debugger:
         self.pk.download("WriteRAM", self.scr["WriteRAM"], struct.pack("<II", addr, len(data)), data)
 
     def regs(self):
-        """{'W0'..'W15': value, '+0x40'..: raw words} from the DE register cache (layout beyond W0-W15 not decoded)."""
+        """{'W0'..'W15', 'SR', 'FCR': value, '+0x44'..: other non-zero raw words} from the DE register cache.
+        Only W0-W15, SR and FCR are decoded (checked against MDB); CORCON is not in the cache."""
         raw = self.peek(REGS_ADDR, REGS_LEN)
         w = struct.unpack(f"<{REGS_LEN // 4}I", raw)
         out = {f"W{i}": w[i] for i in range(16)}
-        out.update({f"+0x{4 * i:02X}": w[i] for i in range(16, len(w)) if w[i]})
+        out.update({name: w[off // 4] for off, name in REGS.items()})
+        out.update({f"+0x{4 * i:02X}": w[i] for i in range(16, len(w)) if w[i] and 4 * i not in REGS})
         return out

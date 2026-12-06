@@ -25,6 +25,7 @@ default --retry: flash 0, reset 1, udid 1 (as before).
 """
 import argparse
 import os
+import re
 import struct
 import sys
 import time
@@ -279,7 +280,7 @@ def udid_main(argv):
 
 DBG_ACTIONS = {  # name: (number of numeric arguments, how many of them are optional)
     "attach": (0, 0), "detach": (0, 0), "status": (0, 0), "halt": (0, 0), "run": (0, 0), "pc": (0, 0),
-    "regs": (0, 0), "peek": (2, 1), "poke": (2, 0)}
+    "regs": (0, 0), "peek": (2, 1), "poke": (2, 0), "until": (5, 4), "step": (1, 1)}
 
 
 def _dbg_actions(tokens):
@@ -303,9 +304,15 @@ def _dbg_actions(tokens):
             i += 1
         if len(args) < n - optional:
             raise ValueError(f"{name}: needs {n - optional} number(s)")
+        if i < len(tokens) and tokens[i] not in DBG_ACTIONS and re.fullmatch(r"(0[xX])?[0-9a-fA-F]+", tokens[i]):
+            raise ValueError(f"{name}: takes at most {n} number(s), got {tokens[i]!r} after them")
         if name == "peek" and len(args) == 2 and not 1 <= args[1] <= 256:
             raise ValueError("peek: the word count must be 1..256")
         if name == "peek" and len(args) == 1:
+            args.append(1)
+        if name == "step" and args and not 1 <= args[0] <= 1000:
+            raise ValueError("step: the count must be 1..1000")
+        if name == "step" and not args:
             args.append(1)
         out.append((name, args))
     return out
@@ -318,6 +325,11 @@ def dbg_main(argv):
       halt | run | status | pc | regs
       peek ADDR [N]  N 32-bit words of data memory (SFR/RAM) at ADDR (default 1)
       poke ADDR VAL  write one 32-bit word
+      until ADDR [ADDR ...]
+                     run from a halt with hardware breakpoints at up to 5 program addresses and wait until one
+                     is hit (--timeout s, default 5; on timeout the target is halted and the call fails, exit 3).
+                     The breakpoints last for this run only
+      step [N]       N single instruction steps (default 1), printing the PC after each
       detach         run (if halted) and end: the image keeps running under the debug executive. A reset then
                      stops it at the reset vector (FICD.BKBUG=0); program a normal image to run standalone
     attach needs an image programmed with FICD.BKBUG=0 (debugger enabled) and refuses otherwise.
@@ -329,10 +341,13 @@ def dbg_main(argv):
     ap.add_argument("--serial")
     ap.add_argument("--backup-dir", default=".", help="where attach saves the test-zone page before writing the DE")
     ap.add_argument("--dry-run", action="store_true", help="check the arguments and stop")
+    ap.add_argument("--timeout", type=float, default=5.0, help="seconds `until` waits for a breakpoint (default 5)")
     ap.add_argument("actions", nargs="+", metavar="ACTION")
     a = ap.parse_intermixed_args(argv)
     if not a.serial:
         ap.error("--serial is required")
+    if not 0 < a.timeout <= 3600:
+        ap.error("--timeout must be in (0, 3600] s")
     try:
         acts = _dbg_actions(a.actions)
     except ValueError as e:
@@ -365,6 +380,11 @@ def dbg_main(argv):
                     print("[dbg] running", flush=True)
                 elif name == "pc":
                     print(f"[dbg] PC 0x{d.pc():08X}", flush=True)
+                elif name == "until":
+                    print(f"[dbg] breakpoint hit: halted at PC 0x{d.until(args, a.timeout):08X}", flush=True)
+                elif name == "step":
+                    for i, pc in enumerate(d.step(args[0]), 1):
+                        print(f"[dbg] step {i}: PC 0x{pc:08X}", flush=True)
                 elif name == "regs":
                     for k, v in d.regs().items():
                         print(f"[dbg] {k:>5s} = 0x{v:08X}", flush=True)

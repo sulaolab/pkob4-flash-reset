@@ -33,9 +33,9 @@ def value(v):
 class FakeDe:
     """A PKOB4 (as gen4.Pkob4 / ops use it) with a target that has a debug executive."""
 
-    def __init__(self, zone=DE, attached=False, halted=True, fail=None, bad_write=False, ficd=0xFFFF7F5F):
+    def __init__(self, zone=DE, attached=False, halted=True, fail=None, bad_write=False, ficd=0xFFFF7F5F, hit=True):
         self.zone, self.attached, self.halted, self.ficd = bytearray(zone), attached, halted, ficd
-        self.fail, self.bad_write = fail or {}, bad_write
+        self.fail, self.bad_write, self.hit, self.pc = fail or {}, bad_write, hit, 0x8005B4
         self.calls, self.params, self.serial = [], [], "FAKE"
         self.ram = {}
 
@@ -74,12 +74,18 @@ class FakeDe:
             self.halted = True
         if what == "Run":
             self.halted = False
+            blk = self.ram.get(0x2E24, bytes(52))
+            armed = [struct.unpack_from("<I", blk, 16 + 4 * i)[0] for i in range(5) if blk[0] >> i & 1]
+            if armed and self.hit:          # the CPU reaches the first breakpoint at once
+                self.halted, self.pc = True, armed[0]
+        if what == "SingleStep":
+            self.pc += 2
         if what == "GetHaltStatus":
             return value(dbg.HALTED if self.halted else dbg.RUNNING)
         if what == "GetVersionDE":
             return value(0x020206)
         if what == "GetPC":
-            return value(0x8005B4)
+            return value(self.pc)
         return b"\x0d" + bytes(63)
 
     def upload(self, what, scr, params, n):
@@ -288,6 +294,87 @@ class Session(Base):
                 self.assertFalse({"HoldMCLR", "ReleaseMCLR", "EnterTMOD_LV"} & set(pk.calls))
                 self.assertEqual("Run" in pk.calls, halted)
                 self.assertEqual(self.opened, [("FAKE", False)])
+
+
+# What the MPLAB X IDE v6.35 GUI wrote to 0x2E24 before Run with one user breakpoint at 0x812B40
+# (JDWP capture 2026-12-06 14:18:58, ak-curio-164); that run halted on the breakpoint.
+IDE_ONE_BP = bytes.fromhex("01000000000000000430303030000000402b8100000000000000000000000000"
+                           "000000000c0c0000000000000000000000000000")
+
+
+class Breakpoints(Base):
+    def test_set_up_matches_mdb_without_and_the_ide_with_a_breakpoint(self):
+        self.assertEqual(dbg.run_set_up()[1][1],
+                         bytes(8) + bytes([0x30]) * 5 + bytes(23) + bytes([12, 12]) + bytes(14))  # MDB, no BP
+        self.assertEqual(dbg.run_set_up((0x812B40,))[1][1], IDE_ONE_BP)
+        self.assertEqual(dbg.run_set_up((0x812B40,))[0], (0x2E10, struct.pack("<I", 0x24C2)))  # not MDB's 0x2402
+        two = dbg.run_set_up((0x812B40, 0x812AFC))[1][1]
+        self.assertEqual((two[0], two[8:13], two[20:24]), (3, bytes([4, 4, 0x30, 0x30, 0x30]), bytes.fromhex("fc2a8100")))
+        with self.assertRaises(ValueError):
+            dbg.run_set_up(tuple(range(6)))
+
+    def test_until_writes_the_breakpoint_runs_and_reports_the_hit(self):
+        pk = self.attached()
+        rc, out = self.dbg(pk, "until", "0x812b40")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("breakpoint hit: halted at PC 0x00812B40", out)
+        seq = [w for w, _ in pk.params if w != "GetHaltStatus"]
+        self.assertEqual(seq, ["WriteRAM"] * 3 + ["WritePeripheralFreeze", "GetPC", "Run", "GetPC"])
+        self.assertEqual(pk.ram[0x2E24], IDE_ONE_BP)
+        self.assertEqual(self.opened, [("FAKE", False)])
+
+    def test_the_next_run_clears_the_breakpoints(self):
+        pk = self.attached()
+        rc, out = self.dbg(pk, "until", "0x812b40", "run")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pk.ram[0x2E24], dbg.PRE_RUN[1][1])
+        self.assertFalse(pk.halted)
+
+    def test_until_without_a_hit_halts_the_target_and_is_3(self):
+        pk = self.attached(hit=False)
+        with mock.patch.object(dbg.time, "sleep"):
+            rc, out = self.dbg(pk, "--timeout", "0.05", "until", "0x812b40")
+        self.assertEqual(rc, 3)
+        self.assertIn("no breakpoint hit within 0.05 s; halted at PC 0x008005B4", out)
+        self.assertIn("Halt", pk.calls)
+        self.assertTrue(pk.halted)
+
+    def test_step_from_a_halt_prints_each_pc(self):
+        pk = self.attached()
+        rc, out = self.dbg(pk, "step", "3")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(pk.calls.count("SingleStep"), 3)
+        for i, pc in enumerate((0x8005B6, 0x8005B8, 0x8005BA), 1):
+            self.assertIn(f"step {i}: PC 0x{pc:08X}", out)
+        self.assertIn("step 1: PC", self.dbg(self.attached(), "step")[1])
+
+    def test_until_and_step_while_running_are_refused(self):
+        for argv in (["until", "0x812b40"], ["step"]):
+            with self.subTest(argv=argv):
+                pk = self.attached(halted=False)
+                rc, out = self.dbg(pk, *argv)
+                self.assertEqual(rc, 3)
+                self.assertIn("halt it first", out)
+                self.assertFalse({"Run", "SingleStep", "WriteRAM"} & set(pk.calls))
+
+    def test_bad_counts_are_1_and_touch_nothing(self):
+        for argv in (["until"], ["until", "1", "2", "3", "4", "5", "6"], ["step", "0"], ["step", "1001"],
+                     ["--timeout", "0", "until", "1"]):
+            with self.subTest(argv=argv):
+                pk = FakeDe()
+                rc, _ = self.dbg(pk, *argv)
+                self.assertEqual(rc, 1)
+                self.assertEqual(pk.calls, [])
+
+    def test_regs_names_sr_and_fcr(self):
+        pk = self.attached()
+        pk.ram[dbg.REGS_ADDR] = struct.pack("<58I", *range(58))
+        rc, out = self.dbg(pk, "regs")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("   SR = 0x00000010", out)
+        self.assertIn("  FCR = 0x00000038", out)
+        self.assertNotIn("+0x40", out)
+        self.assertIn("+0x44 = 0x00000011", out)
 
 
 class PackData(unittest.TestCase):

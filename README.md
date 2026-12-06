@@ -66,6 +66,7 @@ python pkob4_cli.py dbg --serial <SN> attach            # RESETS the target; it 
 python pkob4_cli.py dbg --serial <SN> run
 python pkob4_cli.py dbg --serial <SN> halt pc peek 0x3188 peek 0x4000 4 regs
 python pkob4_cli.py dbg --serial <SN> poke 0x4000 0x12345678 run
+python pkob4_cli.py dbg --serial <SN> halt until 0x812b40 regs step 3   # run to a hardware breakpoint, then 3 single steps
 python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 ```
 - The image must be programmed with **FICD.BKBUG = 0** (0x7F3010 bit 7, the debugger is enabled), as `mdb` programs a debug session.
@@ -77,9 +78,14 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
   The DE is the one `RIDE_*.hex` of the installed PKOB4_TP that starts at 0x7F0000.
 - The debug session lives in the target. After one `attach`, each later call is a new process and needs no ICSP.
   These calls skip the tool set-up on connect: re-sending it to a running session made a later command hang about 1 time in 10.
-- `peek`/`poke`/`pc`/`regs` need a halted target. `regs` shows W0-W15 from the DE register cache (0x7BFE20).
-  The rest of that cache is printed raw (not decoded yet).
-- Not yet: breakpoints, single step, symbols, dsPIC33CK.
+- `peek`/`poke`/`pc`/`regs`/`until`/`step` need a halted target. `regs` shows W0-W15, SR and FCR from the DE
+  register cache (0x7BFE20). Other non-zero words of that cache are printed raw (not decoded yet).
+- `until ADDR [ADDR ...]` sets up to 5 hardware breakpoints (program addresses, e.g. from `xc-dsc-nm`), runs and
+  waits for a hit (`--timeout`, default 5 s). No hit: the target is halted and the call fails (exit 3). The
+  breakpoints last for that run only. The register values are the ones the MPLAB X IDE writes (captured 2026-12-06);
+  the ones `mdb`'s `break` writes never halted on AK512 and left the PKOB4 hung until it was re-plugged.
+- `step [N]` = N single instruction steps, printing the PC after each. A step into a call goes into it.
+- Not yet: software or data breakpoints, source-line step / step over, symbols, dsPIC33CK.
 
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
