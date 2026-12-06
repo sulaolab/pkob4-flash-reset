@@ -377,6 +377,73 @@ class Breakpoints(Base):
         self.assertIn("+0x44 = 0x00000011", out)
 
 
+class FlashDebug(Base):
+    """flash --debug: FICD.BKBUG cleared in a copy of the HEX, then attach + run on the same connection."""
+
+    def flash(self, pk, hexfile, *argv):
+        self.programmed = []
+
+        def program(t, h, full=True, log=print):
+            self.programmed.append(h)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(ops, "open_tool", return_value=pk), \
+                mock.patch.object(ops.Target, "program", program), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(["flash", "--serial", "FAKE", "--hex", hexfile, *argv])
+        return rc, out.getvalue() + err.getvalue()
+
+    def hexfile(self, ficd=0xFFFF7FDF):
+        from intelhex import IntelHex
+        h = IntelHex()
+        h.puts(0x800000, bytes(range(16)))
+        if ficd is not None:
+            h.puts(0x7F3010, struct.pack("<I", ficd))
+        path = os.path.join(self.tmp, "app.hex")
+        h.write_hex_file(path)
+        return path
+
+    def test_bkbug_is_cleared_then_attached_and_left_running(self):
+        path = self.hexfile()
+        with open(path, "rb") as fh:
+            before = fh.read()
+        pk = FakeDe()
+        rc, out = self.flash(pk, path, "--debug")
+        self.assertEqual(rc, 0, out)
+        (h,) = self.programmed
+        self.assertEqual(struct.unpack("<I", bytes(h.tobinarray(start=0x7F3010, size=4)))[0], 0xFFFF7F5F)
+        self.assertEqual(bytes(h.tobinarray(start=0x800000, size=16)), bytes(range(16)))
+        self.assertIn("FICD 0x7F3010 0xFFFF7FDF -> 0xFFFF7F5F (BKBUG=0, bit 7)", out)
+        self.assertIn("attached (DE 020206) and running", out)
+        self.assertLess(pk.calls.index("EnterDebugMode"), pk.calls.index("Run"))
+        self.assertFalse(pk.halted)
+        with open(path, "rb") as fh:
+            self.assertEqual(fh.read(), before)  # the HEX file itself is not changed
+
+    def test_hex_without_ficd_is_3_and_nothing_is_programmed(self):
+        pk = FakeDe()
+        rc, out = self.flash(pk, self.hexfile(ficd=None), "--debug")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("no FICD word at 0x7F3010", out)
+        self.assertEqual(self.programmed, [])
+        self.assertNotIn("EnterDebugMode", pk.calls)
+
+    def test_debug_with_reset_or_fast_is_1_and_touches_nothing(self):
+        for extra in ("--reset-after-flash", "--fast"):
+            with self.subTest(extra=extra):
+                pk = FakeDe()
+                rc, _ = self.flash(pk, self.hexfile(), "--debug", extra)
+                self.assertEqual(rc, 1)
+                self.assertEqual(pk.calls, [])
+
+    def test_without_debug_the_hex_goes_out_unchanged(self):
+        pk = FakeDe()
+        rc, out = self.flash(pk, self.hexfile())
+        self.assertEqual(rc, 0, out)
+        ficd = struct.unpack("<I", bytes(self.programmed[0].tobinarray(start=0x7F3010, size=4)))[0]
+        self.assertEqual(ficd, 0xFFFF7FDF)
+        self.assertNotIn("EnterDebugMode", pk.calls)
+
+
 class PackData(unittest.TestCase):
     PIC = """<edc:PIC edc:name="DSPIC33AK512MPS512">
   <edc:Freeze edc:addr="0x2E10">

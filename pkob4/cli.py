@@ -1,6 +1,6 @@
 """Command-line front ends, argument- and exit-code-compatible with the retired .NET/Java exes.
 
-  flash_pkob4      --serial SN --hex F [--reset-after-flash] [--device D] [--fast] [--backup-before OUT]
+  flash_pkob4      --serial SN --hex F [--reset-after-flash | --debug] [--device D] [--fast] [--backup-before OUT]
   reset_pkob4      --serial SN | --list [--probe --serial SN[,SN] | --probe-all]   (--device accepted, not checked)
   read_udid_pkob4  --serial SN [--device D]
   pkob4_cli.py dbg --serial SN ACTION [ACTION ...]   (prototype debugger, see dbg_main)
@@ -170,17 +170,26 @@ def flash_main(argv):
     ap.add_argument("--fast", action="store_true",
                     help="erase only the pages the HEX touches (config words must already match)")
     ap.add_argument("--backup-before", metavar="OUT_HEX", help="read the whole chip to OUT_HEX first")
+    ap.add_argument("--debug", action="store_true",
+                    help="program with FICD.BKBUG=0 (debugger enabled), then `dbg attach` + `run`: the image runs "
+                         "under the debug executive. Use a HEX from a debug build (it reserves the DE's RAM at "
+                         "0x4000-0x404F). A reset then stops the CPU at its reset vector. If the DE has to be written to the "
+                         "test zone, the old zone page is saved next to the HEX")
     a = ap.parse_args(argv)
     a.retry = 0 if a.retry is None else a.retry
     if a.list:
         return _list()
     if not a.serial or not a.hex:
         ap.error("--serial and --hex are required")
+    if a.debug and (a.reset_after_flash or a.fast):
+        ap.error("--debug cannot be combined with --reset-after-flash (a reset parks a BKBUG=0 image) or --fast "
+                 "(the chip's FICD would have to match already)")
     if not os.path.isfile(a.hex):
         print(f"HEX file not found: {a.hex}", file=sys.stderr)
         return NOT_FOUND
     if a.dry_run:
-        print(f"[flash] dry run: would program {a.hex} -> {a.serial} ({'pages' if a.fast else 'chip erase'})")
+        print(f"[flash] dry run: would program {a.hex} -> {a.serial} ({'pages' if a.fast else 'chip erase'}"
+              f"{', debug: BKBUG=0 then attach + run' if a.debug else ''})")
         return 0
     from intelhex import IntelHex
     from . import ops
@@ -190,11 +199,14 @@ def flash_main(argv):
         return FAILED
 
     def body():
+        nonlocal h
         with ops.open_tool(a.serial) as pk:
             t = ops.Target(pk, release=a.reset_after_flash)
             with t:
                 try:
                     how = _check_device(t, a)  # mismatch -> refuse BEFORE the chip is touched
+                    if a.debug:
+                        h = _debug_image(h, t)
                 except RuntimeError:
                     t.release = True  # nothing was touched: let the image that was running run again
                     raise
@@ -205,9 +217,37 @@ def flash_main(argv):
             if t.leave_error:  # programmed and verified, but the target is not running
                 print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)
                 return LEAVE_FAILED
+            if a.debug:
+                # Without this the board would look dead: a BKBUG=0 image waits at its reset vector.
+                from . import dbg
+                d = dbg.Debugger(pk, log=lambda s: print(f"[flash] {s}", flush=True))
+                ver = d.attach(os.path.dirname(os.path.abspath(a.hex)))
+                d.run()
+                print(f"[flash] debug: attached (DE {ver:06X}) and running. `dbg` works now; a reset stops the "
+                      "image at its reset vector, program a normal image to run standalone", flush=True)
         return 0
 
     return _run("flash", a, body)
+
+
+def _debug_image(h, t):
+    """A copy of HEX `h` with FICD.BKBUG cleared (debugger enabled), as MPLAB's debug Program writes it.
+    RuntimeError (nothing touched) if the HEX has no FICD word: the erased chip would then keep BKBUG=1."""
+    from intelhex import IntelHex
+    from . import dbg
+    if not t.device:
+        raise RuntimeError(f"--debug: {t.name} is not in the installed DFPs -- FICD is unknown")
+    addr, bit = dbg.ficd_bkbug(t.device)
+    if not any(s <= addr and addr + 4 <= e for s, e in h.segments()):
+        raise RuntimeError(f"--debug: {t.name}: the HEX has no FICD word at 0x{addr:06X}, so BKBUG cannot be "
+                           "cleared (nothing was written)")
+    word = bytes(h.tobinarray(start=addr, size=4))
+    out = IntelHex(h)
+    out[addr + bit // 8] = word[bit // 8] & ~(1 << bit % 8)
+    new = bytes(out.tobinarray(start=addr, size=4))
+    print(f"[flash] debug: FICD 0x{addr:06X} 0x{int.from_bytes(word, 'little'):08X} -> "
+          f"0x{int.from_bytes(new, 'little'):08X} (BKBUG=0, bit {bit})", flush=True)
+    return out
 
 
 def reset_main(argv):

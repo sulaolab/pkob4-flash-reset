@@ -20,6 +20,7 @@ build output -> flash -> reset by PKOB4 serial.
 ## Usage (same options and exit codes as the old exes)
 ```powershell
 .\flash_pkob4.cmd --serial <SN> --hex <file.hex> [--reset-after-flash] [--fast] [--backup-before OUT.hex]
+.\flash_pkob4.cmd --serial <SN> --hex <debug-build.hex> --debug   # BKBUG=0, then attach + run (see "Debugger")
 .\reset_pkob4.cmd --serial <SN>
 .\read_udid_pkob4.cmd --serial <SN>                 # UDID1..4, UDID128, Serial:, Device:
 .\reset_pkob4.cmd --list                            # USB enumeration only
@@ -71,6 +72,11 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 ```
 - The image must be programmed with **FICD.BKBUG = 0** (0x7F3010 bit 7, the debugger is enabled), as `mdb` programs a debug session.
   `attach` reads FICD and refuses BKBUG=1 (exit 3). Nothing is written in that case and the image runs again.
+- `flash --debug` does that: it clears BKBUG in a copy of the HEX (the file is not changed), programs it, then
+  attaches and runs, so the board does not look dead. Give it a HEX from a **debug build** (it reserves the DE's RAM
+  at 0x4000-0x404F; MPLAB's own debug HEX still has BKBUG=1, MPLAB clears it while programming, as `--debug` does).
+  A HEX without the FICD word is refused before anything is written. `--debug` does not combine with
+  `--reset-after-flash` or `--fast`.
   An image with BKBUG=0 does **not run on its own after a reset**: the CPU waits at its reset vector for a debugger.
   To run it, use `attach` + `run`, or program a normal image again.
 - `attach` checks the debug executive in the test zone (0x7F0000). If it is missing or different, `attach` first
