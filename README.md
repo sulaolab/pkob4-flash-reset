@@ -28,7 +28,7 @@ build output -> flash -> reset by PKOB4 serial.
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
 `--device` is optional for dsPIC33AK: the chip is always identified from its Device ID (see "Device type" below).
-**dsPIC33CK (experimental) needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
+**dsPIC33CK needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
 Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device`.
 Any other option is refused (exit 1, nothing is done) -- including the removed Java options `--check-java --shutdown-boost --clean-java`, so an old caller fails loudly instead of resetting a board.
 Abbreviations are refused too (`--verb` for `--verbose`, `--fas` for `--fast`): spell every option out.
@@ -62,9 +62,14 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
 
-## dsPIC33CK (flash / UDID / probe) -- EXPERIMENTAL
-**Experimental until it has been verified on a dsPIC33CK board** (config page erase / write / read-back, boot after a flash).
-Everything below is tested against a fake chip only; do not treat dsPIC33CK as supported yet.
+## dsPIC33CK (flash / UDID / probe)
+**Verified on one board:** ck-ev97 (dsPIC33CK1024MP710, EV97U97A DIM, single partition), 2026-12-07, tool at 21a763a:
+`read_udid_pkob4` and `reset_pkob4 --list --probe` (Device ID 0xA065); full flash with `--backup-before` (EraseChip, 31542
+instructions + 15 config words, verify PASS, FSIGN read back 0xFF7FFF) and the board booted (console banner); the backup
+flashed back the same way (18 config words); `--fast` (31 pages) after it; every run exit 0, no Java process started. The
+other dsPIC33CK parts are taken on the identity of their scripts and DFP memory map, not on hardware. Not exercised on
+hardware: the refusals (dual-partition FBOOT, bad FSIGN, `--fast` on a chip with a bad FSIGN) -- those are tested against a
+fake chip only.
 
 Even `EnterTMOD_LV` and `GetDeviceID` are family scripts, so the family must be known before the first byte goes to
 the target. It is taken from the `--device` **name**: `dsPIC33AK...` / `33AK...` = dsPIC33AK, `dsPIC33CK...` / `33CK...` =

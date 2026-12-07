@@ -164,12 +164,9 @@ def _family(ap, a):
     when --device is omitted, as before dsPIC33CK was supported."""
     from . import packs
     try:
-        fam = packs.family_for(a.device) or packs.AK
+        return packs.family_for(a.device) or packs.AK
     except ValueError as e:
         ap.error(str(e))
-    if fam is packs.CK:
-        print("note: dsPIC33CK support is EXPERIMENTAL (not yet verified on a dsPIC33CK board)", file=sys.stderr)
-    return fam
 
 
 def _check_device(t, a):
