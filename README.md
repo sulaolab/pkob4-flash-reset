@@ -148,6 +148,7 @@ programming scripts. No Java and no MPLAB X tool process.
     python -m pip install -r requirements-nedbg.txt          # pymcuprog, intelhex (separate from requirements.txt)
     flash_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005 --hex app.hex --reset-after-flash
     reset_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005
+    flash_nedbg --serial MC020129402AUR000835 --device dsPIC33AK512MPS506 --hex app.hex --backup-before before.hex
     flash_nedbg --list                                         # connected nEDBG serials (no target contact)
 
 - Options: `--serial` (the nEDBG USB serial, in full), `--device` (required), `--hex`, `--reset-after-flash`,
@@ -168,9 +169,9 @@ programming scripts. No Java and no MPLAB X tool process.
   serial-monitor on the console keeps running. `--list` only enumerates USB HID: no session, no reset.
 - PKOB4-only options (`--fast`, `--debug`, `--retry`, `--probe`, `--probe-all` and the legacy timeouts) are
   refused by name with exit 1. They are not silently ignored.
-- Supported parts: **dsPIC33CK256MC005** (EV08P02A) only. A part is added after the same bench check (flash
-  a build HEX, verify, FSIGN read-back, reset, boot banner). The dsPIC33AK Curiosity Nanos are not supported
-  yet.
+- Supported parts: **dsPIC33CK256MC005** (EV08P02A) and **dsPIC33AK512MPS506** (EV17P63A, see "dsPIC33AK512MPS506"
+  below). A part is added after the same bench check (flash a build HEX, verify, read-back, reset, boot banner).
+  No other dsPIC33AK Curiosity Nano is supported.
 - What the wrapper adds to pymcuprog:
   - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
     Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
@@ -195,6 +196,24 @@ programming scripts. No Java and no MPLAB X tool process.
     backup), and refuses any other value before anything is erased. The value is added to a temporary
     copy; the given HEX is never changed. The bulk erase is not relied on to restore FSIGN, unlike the
     PKOB4 tool's EraseChip. Exit 0 requires both the full verify and a separate FSIGN read-back to pass.
+- **dsPIC33AK512MPS506** (EV17P63A Curiosity Nano). Drag-and-drop onto the nano's drive stays the normal way
+  to program it (the nano repo's scripts are not changed); `flash_nedbg` is the extra path that verifies, reads
+  back, backs up and resets by serial. What differs from the dsPIC33CK:
+  - no FSIGN, and nothing is added to the image: the HEX is written as it is. Its configuration words (FICD,
+    FICDBKUP, FBOOT, FBOOTBKUP in an XC-DSC build) are pymcuprog's own `config_words` memory (0x7F3000, 0x2000
+    bytes) and are written, verified and read back like the flash. No configuration word gets any special
+    treatment. (This part has no FBTSEQ; its boot word is FBOOT 0x7F40D0 / FBOOTBKUP 0x7F48D0.)
+  - the HEX must lie inside the program flash 0x800000-0x87FFFF (single partition) and the configuration-word
+    memory 0x7F3000-0x7F4FFF, or it is refused (exit 3) before USB. A dual-partition HEX falls outside and is
+    refused.
+  - pymcuprog's own device info (`dspic33ak512mps506.py`) is used and never built here; it must agree with the
+    DFP and with the bench-checked values (`parts.DEPENDS_AK`, `parts.AK_CONSTANTS`, `parts.VERIFIED` from
+    `dsPIC33AK-MP_DFP` 1.7.283: Device ID 0xA779, flash 0x800000-0x880000, configuration sectors
+    0x7F3000-0x7F48D4, 1024-word page, 128-word row), or the result is exit 3.
+  - `--backup-before` reads the flash **and** the configuration words, so the backup restores both.
+  - after the verify, the configuration words are read back: every word the HEX writes must read back as
+    written (else exit 3), and any other word that is not blank is named in a warning (named only).
+  - bench check: **not run yet** (the board was not connected when this was written).
 - `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
   erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
   the target gets a reset pulse. If that pulse fails too, the exit code is 6.

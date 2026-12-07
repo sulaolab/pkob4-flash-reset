@@ -22,6 +22,10 @@ of every operation.
 flash: Device ID check -> (backup) -> bulk erase -> write -> verify -> FSIGN read-back
 (-> reset). The FSIGN factory value is added to a temporary copy of the image when the HEX does not
 carry it (the given HEX is never changed; --backup-before may not name it). See parts.py / hexprep.py.
+dsPIC33AK (no FSIGN): Device ID check -> (backup of the flash and the configuration words) -> bulk
+erase -> write -> verify (the HEX's configuration words included) -> configuration-word read-back
+(-> reset). The configuration words are written from the HEX as they are; the read-back compares each
+one the HEX writes and names any other one that is not blank (named only: nothing is done about it).
 
 Session lifecycle: connect -> start session -> work -> (reset pulse on error) -> end session ->
 disconnect. Every cleanup step is attempted even when an earlier one failed, a cleanup failure never
@@ -35,7 +39,8 @@ exit codes (as flash_pkob4)
   1 invalid arguments, a part that is not supported, an untested pymcuprog (flash)
   2 not found: nEDBG serial, HEX file, DFP (.PIC / scripts), pymcuprog (pip install -r requirements-nedbg.txt)
   3 operation failed: Device ID mismatch, HEX refused (range / FSIGN), DFP / device info not as
-    verified, erase / write / verify failure, FSIGN read-back not factory, pymcuprog error
+    verified, erase / write / verify failure, FSIGN read-back not factory (dsPIC33AK: a configuration
+    word read back not as the HEX wrote it, or the read-back failed), pymcuprog error
   5 unexpected exception (or interrupted)
   6 the target may have been left held in reset / in programming mode: the reset release, the end of
     the session or the stop of a partly started session failed, either after the operation succeeded
@@ -82,6 +87,12 @@ FLASH_STATE = {
     "fsign_bad": "flash: new image written and verified, but FSIGN is not the factory value -- the chip "
                  "will not start. Flash again",
     "good": "flash: new image written, verified, FSIGN factory",
+    # dsPIC33AK (no FSIGN; its configuration words are part of the HEX and of the verify)
+    "ak_verified": "flash: new image written and verified (its configuration words included), but the "
+                   "configuration words could not be read back -- the words outside the HEX are not known",
+    "ak_cfg_bad": "flash: new image written and verified, but a configuration word read back is not what the HEX "
+                  "wrote -- do not trust the image. Flash again",
+    "ak_good": "flash: new image written, verified, configuration words read back as the HEX wrote them",
 }
 
 
@@ -162,7 +173,7 @@ class Watchdog:
 def _parser(prog, flash):
     ap = argparse.ArgumentParser(prog=prog, allow_abbrev=False)
     ap.add_argument("--serial", help="nEDBG USB serial (in full)")
-    ap.add_argument("--device", help="part, for example dsPIC33CK256MC005 (required except for --list)")
+    ap.add_argument("--device", help="part: dsPIC33CK256MC005 or dsPIC33AK512MPS506 (required except for --list)")
     ap.add_argument("--list", action="store_true", help="list connected nEDBG serials (no target contact)")
     ap.add_argument("--dry-run", action="store_true", help="check everything that needs no USB, then stop")
     ap.add_argument("--verbose", action="store_true", help="pymcuprog log at INFO")
@@ -454,6 +465,8 @@ def flash_main(argv):
     except ValueError as e:
         raise Fail(FAILED, str(e))
     vers = _check_versions("flash_nedbg", not a.allow_untested_pymcuprog, a.dry_run)
+    if part.family == "ak":
+        return _flash_ak(a, part, ih, fsign, vers)
     how = {"added": "not in the HEX: factory value added", "kept": "factory value in the HEX"}[fsign]
     if a.dry_run:
         print(f"[flash_nedbg] dry run: {part.name} (Device Id 0x{part.device_id:04X}) on nEDBG {a.serial}, "
@@ -503,6 +516,75 @@ def flash_main(argv):
                 raise Fail(FAILED, f"FSIGN read back {got:06X}, not the factory {part.fsign_factory:06X}")
             s.state = "good"
             log(f"FSIGN {got:06X} (factory)")
+            if a.reset_after_flash:
+                _release(s, log)
+            return OK
+
+        return _run("flash_nedbg", a, part, body, vers, state="untouched")
+    finally:
+        os.remove(tmp)
+
+
+def _flash_ak(a, part, ih, cfg, vers):
+    """flash of a dsPIC33AK: cfg = {byte address: value} of the configuration words the HEX writes."""
+    show = lambda words: ", ".join(f"0x{ad:06X}={v:08X}" for ad, v in sorted(words.items())) or "none"
+    if a.dry_run:
+        print(f"[flash_nedbg] dry run: {part.name} (Device Id 0x{part.device_id:04X}) on nEDBG {a.serial}, "
+              f"HEX {a.hex}, configuration words in the HEX (written as they are): {show(cfg)}, "
+              f"DFP {part.dfp} scripts {part.scripts}; "
+              + ", ".join(f"{k} {v or 'NOT INSTALLED'}" for k, v in vers.items())
+              + f"; erase + write + verify + configuration read-back{' + reset' if a.reset_after_flash else ''}. "
+                f"Nothing sent.")
+        return OK
+    fd, tmp = tempfile.mkstemp(suffix=".hex", prefix="nedbg_")
+    os.close(fd)
+    try:
+        ih.write_hex_file(tmp)
+
+        def body(s, log):
+            if a.backup_before:
+                t = time.monotonic()
+                with s.wd.step("backup read", "long"):
+                    s.write_hex_file(a.backup_before, s.b.read_memory("flash") + s.b.read_memory("config_words"))
+                log(f"backup (flash + configuration words) -> {a.backup_before} ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            s.state = "erasing"
+            with s.wd.step("bulk erase"):
+                s.b.erase()
+            s.state = "erased"
+            log(f"bulk erase ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            with s.wd.step("write", "long"):
+                s.b.write_hex_to_target(tmp)
+            s.state = "written"
+            log(f"write ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            with s.wd.step("verify", "long"):
+                same = s.b.verify_hex(tmp)
+            if not same:
+                raise Fail(FAILED, "verify FAILED")
+            s.state = "ak_verified"
+            log(f"verify PASS ({time.monotonic() - t:.1f} s)")
+            try:
+                with s.wd.step("configuration read-back"):
+                    data = s.b.read_memory("config_words")[0].data
+                back = {part.cfg_begin_byte + o: hexprep.ak_word(data, o)
+                        for o in range(0, len(data) - len(data) % hexprep.W, hexprep.W)}
+            except Exception as e:
+                raise Fail(FAILED, f"configuration read-back FAILED ({type(e).__name__}: {e})")
+            bad = {ad: v for ad, v in cfg.items() if back.get(ad) != v}
+            if bad:
+                s.state = "ak_cfg_bad"
+                raise Fail(FAILED, "configuration word(s) read back not as the HEX wrote them: " + ", ".join(
+                    f"0x{ad:06X} HEX {v:08X} read " + (f"{back[ad]:08X}" if ad in back else "nothing")
+                    for ad, v in sorted(bad.items())))
+            other = {ad: v for ad, v in back.items() if ad not in cfg and v != 0xFFFFFFFF}
+            s.state = "ak_good"
+            log(f"configuration read-back: {show(cfg)} as written; "
+                + (f"not in the HEX and not blank: {show(other)}" if other else "every other word blank"))
+            if other:
+                print(f"warning: configuration word(s) not in the HEX and not blank after the erase: {show(other)}",
+                      file=sys.stderr)
             if a.reset_after_flash:
                 _release(s, log)
             return OK
