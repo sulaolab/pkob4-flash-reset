@@ -1,5 +1,7 @@
 # pkob4 (Python) -- Java-free flash / reset / UDID for dsPIC33AK Curiosity boards
 
+(Curiosity Nano boards, which have an nEDBG: see [`flash_nedbg` / `reset_nedbg`](#nedbg-curiosity-nano-flash_nedbg--reset_nedbg).)
+
 Drop-in replacement for the retired `flash_pkob4.exe` / `reset_pkob4.exe` / `read_udid_pkob4.exe`
 (35 MB each, which drove MPLAB X `mdb` / `ipecmdboost` Java). This version talks to the PKOB4
 directly over USB (GEN4 protocol, WinUSB via libusb). No Java and no MPLAB X tool process is started.
@@ -138,8 +140,39 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 - `step [N]` = N single instruction steps, printing the PC after each. A step into a call goes into it.
 - Not yet: software or data breakpoints, source-line step / step over, symbols, dsPIC33CK.
 
+## nEDBG (Curiosity Nano): `flash_nedbg` / `reset_nedbg`
+Curiosity Nano boards carry an nEDBG, not a PKOB4. For these, `flash_nedbg` / `reset_nedbg` drive the
+nEDBG through [pymcuprog](https://pypi.org/project/pymcuprog/) (Microchip, MIT, pip) with the DFP's own
+programming scripts. No Java and no MPLAB X tool process.
+
+    python -m pip install -r requirements-nedbg.txt          # pymcuprog, intelhex (separate from requirements.txt)
+    flash_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005 --hex app.hex --reset-after-flash
+    reset_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005
+    flash_nedbg --list                                         # connected nEDBG serials (no target contact)
+
+- Options: `--serial` (the nEDBG USB serial, in full), `--device` (required), `--hex`, `--reset-after-flash`,
+  `--backup-before OUT.hex` (read the whole flash first), `--dry-run` (check the arguments, the HEX and the DFP;
+  nothing is sent), `--verbose`. No abbreviations; an unknown option is exit 1. The exit codes are the ones above
+  (0 / 1 / 2 / 3 / 5 / 6).
+- Python: `NEDBG_PYTHON`, else `PKOB4_PYTHON`, else `python`.
+- Supported parts: **dsPIC33CK256MC005** (EV08P02A) only. A part is added after the same bench check (flash
+  a build HEX, verify, FSIGN read-back, reset, boot banner). The dsPIC33AK Curiosity Nanos are not supported
+  yet.
+- What the wrapper adds to pymcuprog:
+  - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
+    Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
+  - the DFP scripts path (`scripts/<part>/`).
+  - **FSIGN** (PC 0x2BF14, factory 0xFF7FFF). The ROM does not boot the chip without it. An XC-DSC HEX does
+    not carry it and pymcuprog's bulk erase leaves it blank. `flash_nedbg` therefore adds the factory
+    value to the image when the HEX lacks it, keeps it when the HEX holds exactly that value (a read-back
+    backup), and refuses any other value. After the write it reads FSIGN back.
+- `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
+  erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
+  the target gets a reset pulse. If that pulse fails too, the exit code is 6.
+
 ## Tests / vendoring
-- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
+- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 and a fake
+  pymcuprog (no hardware; pymcuprog itself is only needed for the two tests that compare with it).
 - `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo
   and makes sure its `.gitattributes` really makes the shims LF and the `.cmd` files CRLF (creates it, or appends
   the rules that do not take effect to an existing one, and re-checks). "Takes effect" is judged by `git check-attr`

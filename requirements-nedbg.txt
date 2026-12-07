@@ -1,0 +1,3 @@
+# nEDBG tool only (flash_nedbg / reset_nedbg); the PKOB4 tool needs requirements.txt
+pymcuprog>=3.19,<4
+intelhex>=2.3

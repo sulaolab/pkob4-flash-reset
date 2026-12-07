@@ -1,0 +1,443 @@
+"""nedbg (nEDBG / Curiosity Nano through pymcuprog) without a board: DFP parsing, HEX preparation
+(FSIGN), argument handling and every failure path of flash / reset against a fake pymcuprog Backend.
+
+run:  python -m unittest discover -s tests -v
+(pymcuprog is not needed; the two tests that compare with the real pymcuprog / DFP skip without them)
+"""
+import contextlib
+import glob
+import io
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from intelhex import IntelHex  # noqa: E402
+
+from nedbg import cli, hexprep, parts  # noqa: E402
+
+PIC = """<edc:PIC edc:name="dsPIC33CK256MC005">
+  <edc:DeviceIDSector edc:beginaddr="0xff0000" edc:endaddr="0xff0002" edc:mask="0xffff0000" edc:value="0xa2720000"/>
+  <edc:WORMHoleSector edc:beginaddr="0x2bf00" edc:endaddr="0x2c000" edc:regionid="cfgmem"/>
+  <edc:DCRDef edc:_addr="0x2bf14" edc:cname="FSIGN" edc:desc="FSIGN" edc:factorydefault="0xff7fff" edc:impl="0xffffff"/>
+</edc:PIC>
+"""
+PART = parts.parse_pic(PIC, "dspic33ck256mc005", "x.PIC", "scripts")
+SERIAL = "MC020162801RYN000270"
+FSIGN_HEX = 0x2BF14 * 2
+
+
+def write_hex(path, words):
+    """words: {pc: 24-bit value} -> dsPIC HEX (4 bytes per word, phantom 0x00)."""
+    ih = IntelHex()
+    for pc, v in words.items():
+        hexprep._put(ih, pc * 2, v)
+    ih.write_hex_file(path)
+
+
+class Rec:
+    """A fake pymcuprog: the Backend records every call in `ops`; knobs say what goes wrong."""
+
+    def __init__(self):
+        self.ops = []
+        self.tools = [SERIAL]
+        self.dev_id = 0xA272
+        self.verify = True
+        self.fsign_back = 0xFF7FFF
+        self.release_fails = False
+        self.erase_fails = False
+        self.written = None
+        self.backup = None
+        rec = self
+
+        class Tool:
+            def __init__(self, sn):
+                self.serial_number, self.product_string = sn, "nEDBG CMSIS-DAP"
+
+        class Backend:
+            @staticmethod
+            def get_available_hid_tools(serial_substr, tool_name):
+                return [Tool(s) for s in rec.tools]
+
+            def connect_to_tool(self, conn):
+                rec.ops.append(("connect", conn.serialnumber))
+
+            def start_session(self, cfg):
+                rec.ops.append(("start", cfg.device, cfg.packpath))
+
+            def read_device_id(self):
+                rec.ops.append(("devid",))
+                return bytearray(rec.dev_id.to_bytes(2, "little"))
+
+            def erase(self):
+                rec.ops.append(("erase",))
+                if rec.erase_fails:
+                    raise RuntimeError("erase timeout")
+
+            def write_hex_to_target(self, path):
+                rec.ops.append(("write",))
+                ih = IntelHex()
+                ih.fromfile(path, format="hex")
+                rec.written = ih
+
+            def verify_hex(self, path):
+                rec.ops.append(("verify",))
+                return rec.verify
+
+            def read_memory(self, name, offset=0, numbytes=0):
+                rec.ops.append(("read", name, offset, numbytes))
+                data = bytearray([0xFF] * (numbytes or 32))
+                if numbytes:
+                    o = FSIGN_HEX - offset
+                    data[o:o + 4] = bytes([*rec.fsign_back.to_bytes(3, "little"), 0])
+                return [mock.Mock(data=data)]
+
+            def hold_in_reset(self):
+                rec.ops.append(("hold",))
+
+            def release_from_reset(self):
+                rec.ops.append(("release",))
+                if rec.release_fails:
+                    raise RuntimeError("release: tool gone")
+
+            def end_session(self):
+                rec.ops.append(("end",))
+
+            def disconnect_from_tool(self):
+                rec.ops.append(("disconnect",))
+
+        class SessionConfig:
+            def __init__(self, device):
+                self.device, self.packpath = device, None
+
+        class Conn:
+            def __init__(self, serialnumber=None, tool_name=None):
+                self.serialnumber, self.tool_name = serialnumber, tool_name
+
+        def write_memories_to_hex(path, segments):
+            rec.ops.append(("backup", path))
+            rec.backup = path
+
+        self.mods = (Backend, SessionConfig, Conn, write_memories_to_hex)
+
+    def names(self):
+        return [o[0] for o in self.ops]
+
+
+class CliCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.hex = os.path.join(self.tmp, "app.hex")
+        write_hex(self.hex, {0x0: 0x040200, 0x2: 0x000000, 0x200: 0x123456})
+        self.rec = Rec()
+        for target, kw in ((cli, dict(_load=lambda: self.rec.mods)),
+                           (parts, dict(find=mock.Mock(return_value=PART), install_device_info=mock.Mock())),
+                           (cli.time, dict(sleep=lambda s: None))):
+            p = mock.patch.multiple(target, **kw)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = cli.main(list(argv))
+        return rc, out.getvalue(), err.getvalue()
+
+    def flash(self, *extra):
+        return self.run_cli("flash", "--serial", SERIAL, "--device", "dsPIC33CK256MC005", "--hex", self.hex, *extra)
+
+
+class Flash(CliCase):
+    def test_flash_writes_the_image_with_factory_fsign_and_checks_it(self):
+        rc, out, err = self.flash()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rec.names(), ["connect", "start", "devid", "erase", "write", "verify", "read",
+                                            "end", "disconnect"])
+        self.assertEqual(self.rec.ops[1], ("start", "dspic33ck256mc005", "scripts"))
+        self.assertEqual(self.rec.ops[6], ("read", "flash", FSIGN_HEX & ~0xF, 16))
+        self.assertEqual(hexprep._word(self.rec.written, FSIGN_HEX), (True, 0xFF7FFF))
+        self.assertEqual(hexprep._word(self.rec.written, FSIGN_HEX + 4), (True, 0xFFFFFF))
+        self.assertEqual(hexprep._word(self.rec.written, 0x400), (True, 0x123456))
+        self.assertIn("verify PASS", out)
+        self.assertIn("FSIGN FF7FFF (factory)", out)
+        parts.install_device_info.assert_called_once_with(PART)
+
+    def test_reset_after_flash_releases_the_target(self):
+        rc, out, _ = self.flash("--reset-after-flash")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.rec.names()[7:], ["hold", "release", "disconnect"])  # release ended the session
+        self.assertIn("reset released", out)
+
+    def test_backup_before_reads_the_flash_first(self):
+        out_hex = os.path.join(self.tmp, "before.hex")
+        rc, _, _ = self.flash("--backup-before", out_hex)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.rec.names()[3:6], ["read", "backup", "erase"])
+        self.assertEqual(self.rec.ops[3], ("read", "flash", 0, 0))
+        self.assertEqual(self.rec.backup, out_hex)
+
+    def test_device_id_mismatch_writes_nothing(self):
+        self.rec.dev_id = 0x9912
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("Device ID 0x9912", err)
+        self.assertNotIn("erase", self.rec.names())
+        self.assertNotIn("write", self.rec.names())
+        self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])  # the old image runs on
+
+    def test_verify_failure_is_3(self):
+        self.rec.verify = False
+        rc, _, err = self.flash("--reset-after-flash")
+        self.assertEqual(rc, 3)
+        self.assertIn("verify FAILED", err)
+        self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])
+
+    def test_fsign_read_back_not_factory_is_3(self):
+        self.rec.fsign_back = 0xFFFFFF
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("FSIGN read back FFFFFF", err)
+
+    def test_a_pymcuprog_error_is_3(self):
+        self.rec.erase_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("RuntimeError: erase timeout", err)
+
+    def test_release_failure_after_a_good_write_is_6(self):
+        self.rec.release_fails = True
+        rc, _, err = self.flash("--reset-after-flash")
+        self.assertEqual(rc, 6)
+        self.assertIn("held in reset", err)
+        self.assertEqual(self.rec.names()[-1], "disconnect")
+
+    def test_release_failure_while_handling_an_error_is_6_and_quotes_the_error(self):
+        self.rec.verify = False
+        self.rec.release_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 6)
+        self.assertIn("verify FAILED", err)
+        self.assertIn("release afterwards failed", err)
+
+    def test_unknown_serial_is_2_and_nothing_is_opened(self):
+        self.rec.tools = ["MC0000000000000000OTHER"]
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 2)
+        self.assertIn("not connected", err)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_a_serial_suffix_is_not_enough(self):
+        rc, _, _ = self.run_cli("flash", "--serial", SERIAL[-6:], "--device", "dsPIC33CK256MC005", "--hex", self.hex)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_missing_hex_is_2(self):
+        rc, _, err = self.run_cli("flash", "--serial", SERIAL, "--device", "dsPIC33CK256MC005",
+                                  "--hex", os.path.join(self.tmp, "nope.hex"))
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_a_hex_with_another_fsign_is_refused_before_usb(self):
+        write_hex(self.hex, {0x0: 0x040200, 0x2BF14: 0xFFFFFF})
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("refused", err)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_dry_run_sends_nothing(self):
+        with mock.patch.object(cli, "_load", side_effect=AssertionError("USB touched")):
+            rc, out, err = self.flash("--dry-run", "--reset-after-flash")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("not in the HEX: factory value added", out)
+        self.assertIn("+ reset", out)
+        self.assertIn("Nothing sent", out)
+
+    def test_list_prints_the_serials(self):
+        self.rec.tools = [SERIAL, "MC0201628000000000002"]
+        rc, out, _ = self.run_cli("flash", "--list")
+        self.assertEqual(rc, 0)
+        self.assertEqual([ln.split()[0] for ln in out.splitlines()], self.rec.tools)
+        self.rec.tools = []
+        self.assertEqual(self.run_cli("reset", "--list")[0], 3)
+
+
+class Arguments(CliCase):
+    def test_bad_arguments_are_1_and_touch_nothing(self):
+        for what, argv in (("abbreviation", ["flash", "--ser", SERIAL, "--device", "x", "--hex", "h"]),
+                           ("unknown option", ["reset", "--serial", SERIAL, "--device", "x", "--force"]),
+                           ("no --device", ["reset", "--serial", SERIAL]),
+                           ("no --hex", ["flash", "--serial", SERIAL, "--device", "dsPIC33CK256MC005"]),
+                           ("flash option on reset", ["reset", "--serial", SERIAL, "--device", "x", "--hex", "h"]),
+                           ("no subcommand", []),
+                           ("unknown subcommand", ["udid", "--serial", SERIAL])):
+            with self.subTest(what):
+                self.rec.ops.clear()
+                self.assertEqual(self.run_cli(*argv)[0], 1)
+                self.assertEqual(self.rec.ops, [])
+
+    def test_unsupported_part_is_1(self):
+        with mock.patch.object(parts, "find", side_effect=ValueError("--device x: not supported")):
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK64MC105")
+        self.assertEqual(rc, 1)
+        self.assertIn("not supported", err)
+
+    def test_no_dfp_is_2(self):
+        with mock.patch.object(parts, "find", side_effect=FileNotFoundError("dsPIC33CK-MC_DFP not found")):
+            self.assertEqual(self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")[0], 2)
+
+    def test_missing_pymcuprog_is_2_with_the_pip_hint(self):
+        with mock.patch.object(cli, "_load", cli._pymcuprog), \
+                mock.patch.dict(sys.modules, {"pymcuprog": None, "pymcuprog.backend": None}):
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        self.assertEqual(rc, 2)
+        self.assertIn("requirements-nedbg.txt", err)
+
+
+class Reset(CliCase):
+    def test_reset_checks_the_device_then_pulses(self):
+        rc, out, _ = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.rec.names(), ["connect", "start", "devid", "hold", "release", "disconnect"])
+
+    def test_reset_release_failure_is_6(self):
+        self.rec.release_fails = True
+        self.assertEqual(self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")[0], 6)
+
+    def test_reset_of_another_part_is_3(self):
+        self.rec.dev_id = 0x1234
+        rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        self.assertEqual(rc, 3)
+        self.assertIn("Device ID 0x1234", err)
+
+
+class HexPrep(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = os.path.join(tmp.name, "a.hex")
+
+    def prep(self, words):
+        write_hex(self.path, words)
+        return hexprep.prepare(self.path, PART)
+
+    def test_a_build_hex_gets_the_factory_fsign(self):
+        ih, how = self.prep({0x0: 0x040200})
+        self.assertEqual(how, "added")
+        self.assertEqual(hexprep._word(ih, FSIGN_HEX), (True, 0xFF7FFF))
+        self.assertEqual(hexprep._word(ih, FSIGN_HEX + 4), (True, 0xFFFFFF))
+        self.assertEqual(ih[FSIGN_HEX + 3], 0)
+
+    def test_a_read_back_backup_is_kept(self):
+        for what, words in (("next word blank", {0x2BF14: 0xFF7FFF, 0x2BF16: 0xFFFFFF}),
+                            ("next word absent", {0x2BF14: 0xFF7FFF})):
+            with self.subTest(what):
+                ih, how = self.prep(words)
+                self.assertEqual(how, "kept")
+                self.assertEqual(hexprep._word(ih, FSIGN_HEX + 4), (True, 0xFFFFFF))
+
+    def test_any_other_fsign_double_word_is_refused(self):
+        for what, words in (("erased", {0x2BF14: 0xFFFFFF}),
+                            ("other value", {0x2BF14: 0x7F7FFF}),
+                            ("next word written", {0x2BF14: 0xFF7FFF, 0x2BF16: 0x000000}),
+                            ("only the next word", {0x2BF16: 0xFFFFFF})):
+            with self.subTest(what), self.assertRaisesRegex(ValueError, "refused"):
+                self.prep(words)
+
+    def test_data_outside_program_memory_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.prep({0x0: 0, 0x2C000: 0})
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.prep({0x800000: 0})  # debug executive / config space of another kind
+
+    def test_an_empty_hex_is_refused(self):
+        IntelHex().write_hex_file(self.path)
+        with self.assertRaisesRegex(ValueError, "no data"):
+            hexprep.prepare(self.path, PART)
+
+    def test_word_at(self):
+        self.assertEqual(hexprep.word_at(bytes([0, 0, 0, 0, 0xFF, 0x7F, 0xFF, 0]), 4), 0xFF7FFF)
+
+
+class Parts(unittest.TestCase):
+    def test_parse_pic(self):
+        self.assertEqual((PART.device_id, PART.flash_words, PART.fsign_pc, PART.fsign_factory),
+                         (0xA272, 0x2C000, 0x2BF14, 0xFF7FFF))
+        self.assertEqual(PART.fsign_hex, 0x57E28)
+        with self.assertRaises(LookupError):
+            parts.parse_pic(PIC.replace("FSIGN", "FOO"), "x")
+
+    def make_dfp(self, root, ver, pic=True, scripts=True, value="0xa2720000"):
+        d = os.path.join(root, "dsPIC33CK-MC_DFP", ver)
+        if pic:
+            os.makedirs(os.path.join(d, "edc"))
+            with open(os.path.join(d, "edc", "DSPIC33CK256MC005.PIC"), "w") as fh:
+                fh.write(PIC.replace("0xa2720000", value))
+        if scripts:
+            s = os.path.join(d, "scripts", "dspic33ck256mc005")
+            os.makedirs(s)
+            open(os.path.join(s, "dspic33ck256mc005pds.py"), "w").close()
+        return d
+
+    def test_find_takes_the_newest_complete_dfp(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            self.make_dfp(a, "1.9.400", value="0xa2710000")
+            self.make_dfp(a, "1.11.412")
+            self.make_dfp(b, "1.12.1", scripts=False)  # newer, but no scripts: not usable
+            self.make_dfp(b, "1.10.0", value="0xa2700000")
+            p = parts.find("dsPIC33CK256MC005", roots=[a, b])
+            self.assertEqual(p.device_id, 0xA272)
+            self.assertIn("1.11.412", p.pic)
+            self.assertTrue(p.scripts.endswith(os.path.join("scripts", "dspic33ck256mc005")))
+
+    def test_find_errors(self):
+        with self.assertRaisesRegex(ValueError, "not supported"):
+            parts.find("dsPIC33CK64MC105", roots=[])
+        with tempfile.TemporaryDirectory() as a:
+            self.make_dfp(a, "1.0.0", pic=False)
+            with self.assertRaises(FileNotFoundError):
+                parts.find("dsPIC33CK256MC005", roots=[a])
+
+    @unittest.skipUnless(glob.glob(os.path.join(parts.USER_PACKS, "dsPIC33CK-MC_DFP", "*", "edc",
+                                                "DSPIC33CK256MC005.PIC")), "dsPIC33CK-MC_DFP not installed")
+    def test_the_installed_dfp_gives_the_bench_values(self):
+        p = parts.find("dsPIC33CK256MC005")
+        self.assertEqual((p.device_id, p.flash_words, p.fsign_pc, p.fsign_factory),
+                         (0xA272, 0x2C000, 0x2BF14, 0xFF7FFF))
+
+    def test_device_info_matches_pymcuprogs_own_ck64mc105(self):
+        """The constants + the DFP values reproduce the device info pymcuprog ships for a sibling part."""
+        try:
+            from pymcuprog.deviceinfo.devices import dspic33ck64mc105 as shipped
+            from pymcuprog.deviceinfo.eraseflags import ChiperaseEffect
+        except ImportError:
+            self.skipTest("pymcuprog not installed")
+        pics = glob.glob(os.path.join(parts.USER_PACKS, "dsPIC33CK-MC_DFP", "*", "edc", "DSPIC33CK64MC105.PIC"))
+        if not pics:
+            self.skipTest("dsPIC33CK-MC_DFP not installed")
+        with open(sorted(pics, key=parts._ver)[-1], encoding="utf-8", errors="replace") as fh:
+            p = parts.parse_pic(fh.read(), "dspic33ck64mc105")
+        mine = parts.device_info(p, ChiperaseEffect)
+        for k, v in mine.items():
+            self.assertEqual(shipped.DEVICE_INFO.get(k), v, k)
+
+    def test_install_device_info_builds_a_module_only_when_pymcuprog_has_none(self):
+        try:
+            import pymcuprog.deviceinfo.eraseflags  # noqa: F401
+        except ImportError:
+            self.skipTest("pymcuprog not installed")
+        name = "pymcuprog.deviceinfo.devices.dspic33ck256mc005"
+        with mock.patch.dict(sys.modules):
+            sys.modules.pop(name, None)
+            self.assertTrue(parts.install_device_info(PART))
+            self.assertEqual(sys.modules[name].DEVICE_INFO["device_id"], 0xA272)
+            self.assertFalse(parts.install_device_info(PART))  # already there
+
+
+if __name__ == "__main__":
+    unittest.main()

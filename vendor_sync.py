@@ -20,15 +20,21 @@ RUNTIME = ["pkob4/__init__.py", "pkob4/cli.py", "pkob4/gen4.py", "pkob4/ops.py",
            "pkob4/dbg.py",
            "pkob4_cli.py", "requirements.txt",
            "flash_pkob4.cmd", "reset_pkob4.cmd", "read_udid_pkob4.cmd",
-           "flash_pkob4", "reset_pkob4", "read_udid_pkob4"]
+           "flash_pkob4", "reset_pkob4", "read_udid_pkob4",
+           # nEDBG (Curiosity Nano) tool, through pymcuprog (requirements-nedbg.txt)
+           "nedbg/__init__.py", "nedbg/cli.py", "nedbg/hexprep.py", "nedbg/parts.py",
+           "nedbg_cli.py", "requirements-nedbg.txt",
+           "flash_nedbg.cmd", "reset_nedbg.cmd", "flash_nedbg", "reset_nedbg"]
 GA_COMMENT = "# POSIX shell shims must stay LF (bash cannot run a CRLF shebang script)"
-# (pattern, attributes that must be set). The same four rules as this repo's own .gitattributes.
+# (pattern, attributes that must be set). The same six rules as this repo's own .gitattributes.
 GA_RULES = [("flash_pkob4", ("text", "eol=lf")), ("reset_pkob4", ("text", "eol=lf")),
-            ("read_udid_pkob4", ("text", "eol=lf")), ("*.cmd", ("text", "eol=crlf"))]
+            ("read_udid_pkob4", ("text", "eol=lf")), ("*.cmd", ("text", "eol=crlf")),
+            ("flash_nedbg", ("text", "eol=lf")), ("reset_nedbg", ("text", "eol=lf"))]
 GITATTRIBUTES = GA_COMMENT + "\n" + "".join(f"{p} {' '.join(a)}\n" for p, a in GA_RULES)
 # The files that must come out of git with these line endings (what the rules above are FOR).
 SHIM_EOL = {"flash_pkob4": "lf", "reset_pkob4": "lf", "read_udid_pkob4": "lf",
-            "flash_pkob4.cmd": "crlf", "reset_pkob4.cmd": "crlf", "read_udid_pkob4.cmd": "crlf"}
+            "flash_pkob4.cmd": "crlf", "reset_pkob4.cmd": "crlf", "read_udid_pkob4.cmd": "crlf",
+            "flash_nedbg": "lf", "reset_nedbg": "lf", "flash_nedbg.cmd": "crlf", "reset_nedbg.cmd": "crlf"}
 
 
 def lf(b):
