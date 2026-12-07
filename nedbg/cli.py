@@ -39,14 +39,23 @@ exit codes (as flash_pkob4)
   5 unexpected exception (or interrupted)
   6 the target may have been left held in reset / in programming mode: the reset release, the end of
     the session or the stop of a partly started session failed, either after the operation succeeded
-    or while an error was being handled (the message then quotes that error first). Replug the
-    Curiosity Nano USB.
+    or while an error was being handled (the message then quotes that error first). Also when a USB
+    step did not come back within its limit (see STEP_LIMIT): the process is then ended at once so
+    that the USB handle closes, without the usual cleanup. Replug the Curiosity Nano USB.
+
+USB steps that do not come back: pyedbglib can wait on the nEDBG with no end (seen once on EV08P02A,
+2026-12-07: more than 7 minutes after the backup, cause unknown). Python cannot interrupt a thread that
+is blocked in hidapi, so a watchdog thread ends the whole process (exit 6) when one step -- connect,
+Device ID, backup, erase, write, verify, FSIGN read-back, reset, cleanup -- takes longer than its limit.
+The message names the step, its limit and what is in the flash at that point.
 """
 import argparse
+import contextlib
 import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 
 from . import hexprep, parts
@@ -80,6 +89,74 @@ class Fail(Exception):
     def __init__(self, code, msg):
         super().__init__(msg)
         self.code = code
+
+
+# Seconds one USB step may take before the watchdog ends the process (exit 6). "long" is for the steps
+# that move the whole flash (backup, write, verify: 13-36 s each on EV08P02A), "short" for the rest
+# (connect 2-3 s, erase about 1 s). Both are far above what was measured, so that a slow USB hub is
+# not cut off; they exist to end a hang, not to time the board.
+STEP_LIMIT = {"short": 60.0, "long": 300.0}
+
+
+def _hard_exit(code, msg):
+    """End the process now: the thread that waits on USB cannot be interrupted, and the process exit is
+    what closes the HID handle. (A seam for the tests.)"""
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
+
+
+class Watchdog:
+    """One daemon thread for one operation. `with wd.step(name, kind):` arms it for that step; when the
+    step is still running after STEP_LIMIT[kind] seconds, _hard_exit(6, ...) is called once. note() gives
+    what is in the flash at that moment (or None)."""
+
+    def __init__(self, prog, note=lambda: None):
+        self.prog, self.note = prog, note
+        self._cv = threading.Condition()
+        self._step = None  # (name, limit, deadline)
+        self._closed = False
+        self._thread = threading.Thread(target=self._watch, name="nedbg-watchdog", daemon=True)
+        self._thread.start()
+
+    @contextlib.contextmanager
+    def step(self, name, kind="short"):
+        limit = STEP_LIMIT[kind]
+        with self._cv:
+            outer = self._step
+            self._step = (name, limit, time.monotonic() + limit)
+            self._cv.notify()
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._step = outer
+                self._cv.notify()
+
+    def close(self):
+        with self._cv:
+            self._closed = True
+            self._cv.notify()
+        self._thread.join(5)
+
+    def _watch(self):
+        with self._cv:
+            while not self._closed:
+                if self._step is None:
+                    self._cv.wait()
+                    continue
+                name, limit, deadline = self._step
+                left = deadline - time.monotonic()
+                if left > 0:
+                    self._cv.wait(left)
+                    continue
+                note = self.note()
+                _hard_exit(LEAVE_FAILED, f"{self.prog}: {name} did not finish within {limit:g} s (the nEDBG does "
+                                         f"not answer on USB): the process ends now so that the USB handle "
+                                         f"closes; no cleanup was done; " + (f"{note}; " if note else "") + HELD)
+                return
 
 
 def _parser(prog, flash):
@@ -305,10 +382,20 @@ def _run(prog, a, part, body, vers, state=None):
     t0 = time.monotonic()
     s = Session(mods, a.serial, part, log, vers)  # checks only: nothing is open if this raises
     s.state = state
+    s.wd = Watchdog(prog, lambda: FLASH_STATE.get(s.state))
+    try:
+        return _run_session(s, a, part, body, log, t0)
+    finally:
+        s.wd.close()
+
+
+def _run_session(s, a, part, body, log, t0):
     err, rc, pulse = None, None, None
     try:
-        s.open()
-        dev = s.device_id()
+        with s.wd.step("connect / start session"):
+            s.open()
+        with s.wd.step("Device ID read"):
+            dev = s.device_id()
         if dev != part.device_id:
             raise Fail(FAILED, f"Device ID 0x{dev:04X} is not {part.name} (0x{part.device_id:04X}): nothing was written")
         log(f"target {part.name} (Device Id 0x{dev:04X}) on nEDBG {a.serial}")
@@ -318,11 +405,13 @@ def _run(prog, a, part, body, vers, state=None):
             else Fail(FAILED, f"{type(e).__name__}: {e}")
         if err.code != LEAVE_FAILED and s.active:  # let the target run again (the old image, if still there)
             try:
-                s.release()
+                with s.wd.step("reset pulse after the error"):
+                    s.release()
                 pulse = "reset pulse sent after the error"
             except Exception as e2:
                 pulse = e2
-    cleanup = s.cleanup()
+    with s.wd.step("cleanup (end session / disconnect)"):
+        cleanup = s.cleanup()
     severe = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if sev]
     minor = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if not sev]
     flash_note = FLASH_STATE.get(s.state)
@@ -381,25 +470,31 @@ def flash_main(argv):
         def body(s, log):
             if a.backup_before:
                 t = time.monotonic()
-                s.write_hex_file(a.backup_before, s.b.read_memory("flash"))
+                with s.wd.step("backup read", "long"):
+                    s.write_hex_file(a.backup_before, s.b.read_memory("flash"))
                 log(f"backup -> {a.backup_before} ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
             s.state = "erasing"
-            s.b.erase()
+            with s.wd.step("bulk erase"):
+                s.b.erase()
             s.state = "erased"
             log(f"bulk erase ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
-            s.b.write_hex_to_target(tmp)
+            with s.wd.step("write", "long"):
+                s.b.write_hex_to_target(tmp)
             s.state = "written"
             log(f"write ({time.monotonic() - t:.1f} s); FSIGN {how}")
             t = time.monotonic()
-            if not s.b.verify_hex(tmp):
+            with s.wd.step("verify", "long"):
+                same = s.b.verify_hex(tmp)
+            if not same:
                 raise Fail(FAILED, "verify FAILED")
             s.state = "verified"
             log(f"verify PASS ({time.monotonic() - t:.1f} s)")
             base = part.fsign_hex & ~0xF  # one aligned 16-byte read (4 words)
             try:
-                data = s.b.read_memory("flash", base, 16)[0].data
+                with s.wd.step("FSIGN read-back"):
+                    data = s.b.read_memory("flash", base, 16)[0].data
                 got = hexprep.word_at(data, part.fsign_hex - base)
             except Exception as e:
                 raise Fail(FAILED, f"FSIGN read-back FAILED ({type(e).__name__}: {e}): FSIGN not known")
@@ -419,7 +514,8 @@ def flash_main(argv):
 
 def _release(s, log):
     try:
-        s.release()
+        with s.wd.step("reset / release"):
+            s.release()
     except Exception as e:
         raise Fail(LEAVE_FAILED, f"reset / release failed ({type(e).__name__}: {e}): {HELD}")
     log("reset released (the tool does not check that the firmware starts: see the console)")

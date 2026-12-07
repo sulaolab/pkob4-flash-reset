@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -70,7 +71,17 @@ class Rec:
         self.disconnect_fails = False
         self.written = None
         self.backup = None
+        self.hang = None                # an op name that never comes back until `unhang` is set
+        self.unhang = threading.Event()
+        self.slow = {}                  # op name -> seconds it takes (real time)
         rec = self
+
+        def stall(op):
+            if op in rec.slow:
+                threading.Event().wait(rec.slow[op])
+            if rec.hang == op:
+                rec.unhang.wait(5)
+                raise RuntimeError(f"{op}: unblocked by the test")
 
         class Tool:
             def __init__(self, sn):
@@ -129,6 +140,7 @@ class Rec:
 
             def erase(self):
                 rec.ops.append(("erase",))
+                stall("erase")
                 if rec.erase_raises is not None:
                     raise rec.erase_raises
                 if rec.erase_fails:
@@ -136,6 +148,7 @@ class Rec:
 
             def write_hex_to_target(self, path):
                 rec.ops.append(("write",))
+                stall("write")
                 if rec.write_fails:
                     raise RuntimeError("write: timeout")
                 ih = IntelHex()
@@ -148,6 +161,7 @@ class Rec:
 
             def read_memory(self, name, offset=0, numbytes=0):
                 rec.ops.append(("read", name, offset, numbytes))
+                stall("read" if numbytes else "backup")
                 if numbytes and rec.fsign_read_fails:
                     raise RuntimeError("read: no response")
                 data = bytearray([0xFF] * (numbytes or 32))
@@ -161,6 +175,7 @@ class Rec:
 
             def release_from_reset(self):
                 rec.ops.append(("release",))
+                stall("release")
                 if rec.release_fails:
                     raise RuntimeError("release: tool gone")
                 if rec.real_flags:  # pymcuprog ends the session after a release
@@ -633,6 +648,92 @@ class Reset(CliCase):
         rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
         self.assertEqual(rc, 3)
         self.assertIn("Device ID 0x1234", err)
+
+
+class Watchdog(CliCase):
+    """A USB step that does not come back ends the process (exit 6) after its limit (review D4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.exits = []
+
+        def hard_exit(code, msg):  # the real one is os._exit: record, and let the blocked step go on
+            self.exits.append((code, msg))
+            self.rec.unhang.set()
+
+        for p in (mock.patch.object(cli, "_hard_exit", hard_exit),
+                  mock.patch.dict(cli.STEP_LIMIT, {"short": 0.2, "long": 0.2})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fired(self):
+        self.assertEqual(len(self.exits), 1, self.exits)
+        code, msg = self.exits[0]
+        self.assertEqual(code, cli.LEAVE_FAILED)
+        self.assertIn("no cleanup was done", msg)
+        self.assertIn(cli.HELD, msg)
+        return msg
+
+    def no_watchdog_left(self):
+        self.assertFalse([t for t in threading.enumerate() if t.name == "nedbg-watchdog" and t.is_alive()])
+
+    def test_an_erase_that_hangs_ends_the_process_with_6_and_says_the_flash_is_unknown(self):
+        self.rec.hang = "erase"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("flash_nedbg: bulk erase did not finish within 0.2 s", msg)
+        self.assertIn("flash: UNKNOWN", msg)
+        self.no_watchdog_left()
+
+    def test_a_backup_that_hangs_says_nothing_was_erased(self):
+        self.rec.hang = "backup"
+        self.flash("--backup-before", os.path.join(self.tmp, "b.hex"))
+        msg = self.fired()
+        self.assertIn("backup read did not finish", msg)
+        self.assertIn("flash: not changed", msg)
+        self.assertNotIn("erase", self.rec.names())
+
+    def test_a_write_that_hangs_says_the_old_firmware_is_gone(self):
+        self.rec.hang = "write"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("write did not finish", msg)
+        self.assertIn("flash: ERASED", msg)
+
+    def test_a_reset_release_that_hangs_is_6_without_a_flash_note(self):
+        self.rec.hang = "release"
+        self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        msg = self.fired()
+        self.assertIn("reset_nedbg: reset / release did not finish", msg)
+        self.assertNotIn("flash:", msg)
+        self.no_watchdog_left()
+
+    def test_steps_within_their_limit_never_fire_and_the_watchdog_stops(self):
+        rc, _, err = self.flash("--reset-after-flash")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.exits, [])
+        self.no_watchdog_left()
+
+    def test_the_real_exit_ends_a_process_whose_main_thread_is_blocked(self):
+        import subprocess
+        code = ("import threading, nedbg.cli as c; c.STEP_LIMIT['short'] = 0.2; "
+                "w = c.Watchdog('flash_nedbg', lambda: 'flash: not changed (nothing was erased)'); "
+                "cm = w.step('connect / start session'); cm.__enter__(); threading.Event().wait(20); print('not ended')")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        p = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, cli.LEAVE_FAILED, p.stderr)
+        self.assertNotIn("not ended", p.stdout)
+        self.assertIn("connect / start session did not finish within 0.2 s", p.stderr)
+        self.assertIn("flash: not changed", p.stderr)
+
+    def test_a_write_is_held_to_the_long_limit_and_an_erase_to_the_short_one(self):
+        cli.STEP_LIMIT.update(short=0.2, long=30)
+        self.rec.slow = {"write": 0.5}
+        rc, _, err = self.flash()
+        self.assertEqual((rc, self.exits), (0, []), err)
+        self.rec.slow = {"erase": 0.5}
+        self.flash()
+        self.assertIn("bulk erase did not finish within 0.2 s", self.fired())
 
 
 class HexPrep(unittest.TestCase):

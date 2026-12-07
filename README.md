@@ -203,6 +203,17 @@ programming scripts. No Java and no MPLAB X tool process.
   believed), then the tool connection, then the USB handle if pyedbglib still holds it. A cleanup failure never
   hides the original error (the message quotes it first); one that may leave the target held (end of session,
   stop of a partly started session, reset release) makes the exit code 6, also after a successful write.
+- A USB step that does not come back ends the process with exit 6. pyedbglib can wait on the nEDBG with no
+  end: this was seen once on EV08P02A on 2026-12-07, more than 7 minutes after the backup, cause unknown.
+  - A watchdog thread gives each step a limit: 300 s for backup, write and verify, and 60 s for the rest
+    (connect / start session, Device ID, erase, FSIGN read-back, reset, cleanup). Both are far above the
+    measured times (13-36 s and 1-3 s), so a slow hub is not cut off. They are in `nedbg/cli.py`
+    `STEP_LIMIT`.
+  - Python cannot interrupt a thread that is blocked in hidapi, so the process ends at once. The process
+    exit closes the USB handle, and no cleanup is sent.
+  - The message names the step, its limit and what is in the flash at that point (for example
+    `flash: UNKNOWN` for an erase that hung).
+  - Replug the Curiosity Nano USB before the next try.
 - A session that started is taken down by pymcuprog's own end_session (or its release, which ends the
   session); the device model pymcuprog keeps afterwards is never stopped a second time. Only a session whose
   start failed half way gets the extra `programmer.stop()`.
