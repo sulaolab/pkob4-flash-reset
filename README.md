@@ -203,9 +203,14 @@ programming scripts. No Java and no MPLAB X tool process.
   believed), then the tool connection, then the USB handle if pyedbglib still holds it. A cleanup failure never
   hides the original error (the message quotes it first); one that may leave the target held (end of session,
   stop of a partly started session, reset release) makes the exit code 6, also after a successful write.
-- What is in the flash is reported apart from the cleanup: after an error past the erase the message says
-  `flash: ERASED ... the old firmware is gone` even when the reset pulse and the cleanup worked. The tool never
-  checks that the firmware starts; look at the console for that.
+- A session that started is taken down by pymcuprog's own end_session (or its release, which ends the
+  session); the device model pymcuprog keeps afterwards is never stopped a second time. Only a session whose
+  start failed half way gets the extra `programmer.stop()`.
+- What is in the flash is reported apart from the cleanup: an erase that did not finish says
+  `flash: UNKNOWN ...` (erased in part, in whole or not at all); an error after the erase says
+  `flash: ERASED ... the old firmware is gone`, even when the reset pulse and the cleanup worked. A FSIGN
+  read-back that fails is reported as not known, apart from a read-back value that is not the factory one.
+  The tool never checks that the firmware starts; look at the console for that.
 - Without `--reset-after-flash` the target still starts when the session ends, because pymcuprog
   releases MCLR. This was seen on EV08P02A: the boot banner and the audio both came up.
 - Bench check on EV08P02A, 2026-12-07:

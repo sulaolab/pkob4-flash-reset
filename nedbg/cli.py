@@ -62,12 +62,16 @@ HELD = "the target may be held in reset / in programming mode; replug the Curios
 # What is in the flash, by how far flash got (Session.state). Reported apart from the cleanup.
 FLASH_STATE = {
     "untouched": "flash: not changed (nothing was erased)",
-    "erasing": "flash: ERASED -- the old firmware is gone and the image is incomplete; the chip will not "
-               "start. Flash again",
+    "erasing": "flash: UNKNOWN -- the erase did not finish; the flash may be erased in part or in whole, so "
+               "do not count on the old firmware. Flash again",
+    "erased": "flash: ERASED -- the old firmware is gone and the image is incomplete; the chip will not "
+              "start. Flash again",
     "written": "flash: ERASED and rewritten but NOT verified -- the old firmware is gone; do not trust the "
                "image. Flash again",
-    "verified": "flash: new image written and verified, but FSIGN is not the factory value -- the chip "
-                "will not start. Flash again",
+    "verified": "flash: new image written and verified, but FSIGN could not be read back -- whether the chip "
+                "starts is not known. Flash again",
+    "fsign_bad": "flash: new image written and verified, but FSIGN is not the factory value -- the chip "
+                 "will not start. Flash again",
     "good": "flash: new image written, verified, FSIGN factory",
 }
 
@@ -218,7 +222,7 @@ class Session:
         log(", ".join(f"{k} {v}" for k, v in vers.items()) + f"; DFP {part.dfp}; device info: {source}")
         self.serial, self.part, self.log = serial, part, log
         self.b = Backend()
-        self._connected = self._active = self._started = self._opened = False
+        self._connected = self._active = self._started = self._start_done = self._opened = False
         self.state = None
 
     def _flag(self, name, own):
@@ -247,6 +251,7 @@ class Session:
             self.b.start_session(cfg)
         except Exception as e:
             raise Fail(FAILED, f"start session failed: {type(e).__name__}: {e}")
+        self._start_done = True  # from here on pymcuprog's end_session (or release) takes the session down
         self._active = True
 
     def device_id(self):
@@ -266,9 +271,11 @@ class Session:
                 self.b.end_session()
             except Exception as e:
                 failed.append(("end session", True, e))
-        elif self._started and getattr(self.b, "session_active", None) is False \
+        elif self._started and not self._start_done and getattr(self.b, "session_active", None) is False \
                 and getattr(getattr(self.b, "programmer", None), "device_model", None) is not None:
-            # start_session raised once the device model existed: it may have entered programming mode
+            # start_session raised once the device model existed: it may have entered programming mode.
+            # Never after a session that did start: its end_session / release already stopped the model,
+            # which pymcuprog leaves in place, and a second stop() must not be sent.
             try:
                 self.b.programmer.stop()
             except Exception as e:
@@ -379,6 +386,7 @@ def flash_main(argv):
             t = time.monotonic()
             s.state = "erasing"
             s.b.erase()
+            s.state = "erased"
             log(f"bulk erase ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
             s.b.write_hex_to_target(tmp)
@@ -390,9 +398,13 @@ def flash_main(argv):
             s.state = "verified"
             log(f"verify PASS ({time.monotonic() - t:.1f} s)")
             base = part.fsign_hex & ~0xF  # one aligned 16-byte read (4 words)
-            data = s.b.read_memory("flash", base, 16)[0].data
-            got = hexprep.word_at(data, part.fsign_hex - base)
+            try:
+                data = s.b.read_memory("flash", base, 16)[0].data
+                got = hexprep.word_at(data, part.fsign_hex - base)
+            except Exception as e:
+                raise Fail(FAILED, f"FSIGN read-back FAILED ({type(e).__name__}: {e}): FSIGN not known")
             if got != part.fsign_factory:
+                s.state = "fsign_bad"
                 raise Fail(FAILED, f"FSIGN read back {got:06X}, not the factory {part.fsign_factory:06X}")
             s.state = "good"
             log(f"FSIGN {got:06X} (factory)")

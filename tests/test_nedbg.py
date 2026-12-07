@@ -63,6 +63,8 @@ class Rec:
         self.real_flags = False
         self.connect_fails = False      # True: fails after the HID handle was opened (real_flags)
         self.start_fails = None         # "early" (no device model yet) / "late" (device model built)
+        self.fsign_read_fails = False
+        self.write_fails = False
         self.stop_fails = False         # programmer.stop() of a partly started session
         self.end_fails = False
         self.disconnect_fails = False
@@ -112,9 +114,9 @@ class Rec:
 
             def start_session(self, cfg):
                 rec.ops.append(("start", cfg.device, cfg.packpath))
-                if rec.real_flags:
+                if rec.real_flags:  # pymcuprog builds the device model, and keeps it after the session
                     self.programmer = Programmer()
-                    if rec.start_fails == "late":
+                    if rec.start_fails != "early":
                         self.programmer.device_model = object()
                 if rec.start_fails:
                     raise RuntimeError("start: target does not answer")
@@ -134,6 +136,8 @@ class Rec:
 
             def write_hex_to_target(self, path):
                 rec.ops.append(("write",))
+                if rec.write_fails:
+                    raise RuntimeError("write: timeout")
                 ih = IntelHex()
                 ih.fromfile(path, format="hex")
                 rec.written = ih
@@ -144,6 +148,8 @@ class Rec:
 
             def read_memory(self, name, offset=0, numbytes=0):
                 rec.ops.append(("read", name, offset, numbytes))
+                if numbytes and rec.fsign_read_fails:
+                    raise RuntimeError("read: no response")
                 data = bytearray([0xFF] * (numbytes or 32))
                 if numbytes:
                     o = FSIGN_HEX - offset
@@ -158,7 +164,7 @@ class Rec:
                 if rec.release_fails:
                     raise RuntimeError("release: tool gone")
                 if rec.real_flags:  # pymcuprog ends the session after a release
-                    self.session_active = False
+                    self.end_session()
 
             def end_session(self):
                 if rec.real_flags and not self.session_active:
@@ -168,6 +174,8 @@ class Rec:
                     self.session_active = False  # lowered first, as pymcuprog does
                 if rec.end_fails:
                     raise RuntimeError("end session: no response")
+                if rec.real_flags:
+                    self.programmer.stop()  # device_model.stop(); the model itself stays
 
             def disconnect_from_tool(self):
                 if rec.real_flags and not self.connected_to_tool:
@@ -254,10 +262,10 @@ class Flash(CliCase):
         rc, _, err = self.flash()
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.rec.names(), ["connect", "start", "devid", "erase", "write", "verify", "read",
-                                            "end", "disconnect"])
+                                            "end", "programmer stop", "disconnect"])
         self.rec.ops.clear()
         self.assertEqual(self.flash("--reset-after-flash")[0], 0)
-        self.assertEqual(self.rec.names()[7:], ["hold", "release", "disconnect"])
+        self.assertEqual(self.rec.names()[7:], ["hold", "release", "end", "programmer stop", "disconnect"])
 
     def test_device_info_that_disagrees_with_the_dfp_is_3_before_any_session(self):
         with mock.patch.object(parts, "install_device_info", side_effect=LookupError("differs from the DFP")):
@@ -304,7 +312,7 @@ class Flash(CliCase):
         rc, _, err = self.flash()
         self.assertEqual(rc, 3)
         self.assertIn("FSIGN read back FFFFFF", err)
-        self.assertIn(cli.FLASH_STATE["verified"], err)
+        self.assertIn(cli.FLASH_STATE["fsign_bad"], err)
 
     def test_a_pymcuprog_error_is_3(self):
         self.rec.erase_fails = True
@@ -313,15 +321,32 @@ class Flash(CliCase):
         self.assertIn("RuntimeError: erase timeout", err)
         # the cleanup worked, but that does not bring the old firmware back: both are said, apart
         self.assertIn("reset pulse sent after the error", err)
-        self.assertIn("flash: ERASED -- the old firmware is gone", err)
-        self.assertTrue(err.index("erase timeout") < err.index("cleanup:") < err.index("flash: ERASED"))
+        # an erase that did not finish: erased in part, in whole or not at all -- not claimed either way
+        self.assertIn(cli.FLASH_STATE["erasing"], err)
+        self.assertNotIn("flash: ERASED", err)
+        self.assertTrue(err.index("erase timeout") < err.index("cleanup:") < err.index("flash: UNKNOWN"))
+
+    def test_a_write_error_after_the_erase_says_the_old_firmware_is_gone(self):
+        self.rec.write_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("RuntimeError: write: timeout", err)
+        self.assertIn(cli.FLASH_STATE["erased"], err)
+
+    def test_fsign_read_back_failure_is_not_a_bad_fsign(self):
+        self.rec.fsign_read_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("FSIGN read-back FAILED (RuntimeError: read: no response)", err)
+        self.assertIn(cli.FLASH_STATE["verified"], err)
+        self.assertNotIn("not the factory", err)
 
     def test_an_interrupt_still_cleans_up_and_is_5(self):
         self.rec.erase_raises = KeyboardInterrupt()
         rc, _, err = self.flash()
         self.assertEqual(rc, 5)
         self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])
-        self.assertIn("flash: ERASED", err)
+        self.assertIn(cli.FLASH_STATE["erasing"], err)
 
     def test_release_failure_after_a_good_write_is_6(self):
         self.rec.release_fails = True
@@ -356,6 +381,22 @@ class Cleanup(CliCase):
         self.assertIn("start session failed: RuntimeError: start: target does not answer", err)
         self.assertEqual(self.rec.names(), ["connect", "start", "disconnect"])  # no pulse: no session
         self.assertIn(cli.FLASH_STATE["untouched"], err)
+
+    def test_a_session_that_started_is_stopped_once(self):
+        """pymcuprog keeps the device model after end_session / release: no second stop() (re-review)."""
+        reset = ("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        for what, argv, dev_id, want_rc in (("flash", (), 0xA272, 0),
+                                            ("flash --reset-after-flash", ("--reset-after-flash",), 0xA272, 0),
+                                            ("reset", None, 0xA272, 0),
+                                            ("a release after an error", (), 0x1234, 3)):
+            with self.subTest(what):
+                self.rec.ops.clear()
+                self.rec.dev_id = dev_id
+                rc = (self.run_cli(*reset) if argv is None else self.flash(*argv))[0]
+                self.assertEqual(rc, want_rc)
+                self.assertEqual(self.rec.names().count("programmer stop"), 1, self.rec.names())
+                self.assertEqual(self.rec.names().count("end"), 1)
+                self.assertEqual(self.rec.names()[-3:], ["end", "programmer stop", "disconnect"])
 
     def test_a_partly_started_session_is_stopped(self):
         self.rec.start_fails = "late"
