@@ -225,14 +225,27 @@ programming scripts. No Java and no MPLAB X tool process.
 - A USB step that does not come back ends the process with exit 6. pyedbglib can wait on the nEDBG with no
   end: this was seen once on EV08P02A on 2026-12-07, more than 7 minutes after the backup, cause unknown.
   - A watchdog thread gives each step a limit: 300 s for backup, write and verify, and 60 s for the rest
-    (connect / start session, Device ID, erase, FSIGN read-back, reset, cleanup). Both are far above the
-    measured times (13-36 s and 1-3 s), so a slow hub is not cut off. They are in `nedbg/cli.py`
-    `STEP_LIMIT`.
+    (the USB enumeration that finds the nEDBG, connect / start session, Device ID, erase, FSIGN read-back,
+    reset, cleanup). Both are far above the measured times (13-36 s and 1-3 s), so a slow hub is not cut
+    off. They are in `nedbg/cli.py` `STEP_LIMIT`.
+  - `--list` is watched the same way (its USB enumeration, 60 s). A dry run (`--dry-run` without `--list`)
+    starts no watchdog and still touches no USB.
   - Python cannot interrupt a thread that is blocked in hidapi, so the process ends at once. The process
     exit closes the USB handle, and no cleanup is sent.
   - The message names the step, its limit and what is in the flash at that point (for example
-    `flash: UNKNOWN` for an erase that hung).
+    `flash: UNKNOWN` for an erase that hung). A hang in the USB enumeration says that the target was not
+    contacted.
+  - When the hang is in the reset pulse or the cleanup after an error (for example a verify failure), the
+    message also quotes that original error. The error is logged (`[flash_nedbg] error: ...; cleaning up`,
+    stdout, flushed) before the reset pulse and the cleanup start, so it is not lost either way.
   - Replug the Curiosity Nano USB before the next try.
+  - Not covered (recorded, not fixed; a separate watchdog process is not planned for now):
+    - A hang in native code that keeps the Python GIL stops the watchdog thread too, and the process hangs
+      as before. End it by its PID and replug.
+    - After an exit 6 the temporary HEX (`nedbg_*.hex` in the temp directory) is left behind.
+    - After an exit 6 in the backup step, the `--backup-before` file may be missing, partly written, or an
+      older file of the same name. Do not use it as a backup.
+    - After an exit 6 the target's state (held in reset, in programming mode, or running) is not known.
 - A session that started is taken down by pymcuprog's own end_session (or its release, which ends the
   session); the device model pymcuprog keeps afterwards is never stopped a second time. Only a session whose
   start failed half way gets the extra `programmer.stop()`.

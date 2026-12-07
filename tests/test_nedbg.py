@@ -112,6 +112,7 @@ class Rec:
 
             @staticmethod
             def get_available_hid_tools(serial_substr, tool_name):
+                stall("enumerate")
                 return [Tool(s) for s in rec.tools]
 
             def connect_to_tool(self, conn):
@@ -196,6 +197,7 @@ class Rec:
                 if rec.real_flags and not self.connected_to_tool:
                     return
                 rec.ops.append(("disconnect",))
+                stall("disconnect")
                 if rec.disconnect_fails:  # pymcuprog: the housekeeping end fails, the handle stays open
                     raise RuntimeError("housekeeping end failed")
                 if rec.real_flags:
@@ -656,9 +658,11 @@ class Watchdog(CliCase):
     def setUp(self):
         super().setUp()
         self.exits = []
+        self.stdout_at_exit = []  # what was logged (stdout, flushed) when the process would have ended
 
         def hard_exit(code, msg):  # the real one is os._exit: record, and let the blocked step go on
             self.exits.append((code, msg))
+            self.stdout_at_exit.append(getattr(sys.stdout, "getvalue", lambda: "")())
             self.rec.unhang.set()
 
         for p in (mock.patch.object(cli, "_hard_exit", hard_exit),
@@ -666,12 +670,16 @@ class Watchdog(CliCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def fired(self):
+    def fired(self, target=True):
         self.assertEqual(len(self.exits), 1, self.exits)
         code, msg = self.exits[0]
         self.assertEqual(code, cli.LEAVE_FAILED)
         self.assertIn("no cleanup was done", msg)
-        self.assertIn(cli.HELD, msg)
+        if target:
+            self.assertIn(cli.HELD, msg)
+        else:
+            self.assertNotIn(cli.HELD, msg)
+            self.assertIn("the target was not contacted; replug the Curiosity Nano USB", msg)
         return msg
 
     def no_watchdog_left(self):
@@ -707,6 +715,82 @@ class Watchdog(CliCase):
         self.assertIn("reset_nedbg: reset / release did not finish", msg)
         self.assertNotIn("flash:", msg)
         self.no_watchdog_left()
+
+    # GPT review of bfca809, P1: the USB enumeration (inside Session(), and --list) is watched too
+    def test_a_usb_enumeration_that_hangs_is_6_before_any_target_contact(self):
+        self.rec.hang = "enumerate"
+        self.flash("--backup-before", os.path.join(self.tmp, "b.hex"))
+        msg = self.fired(target=False)
+        self.assertIn(f"flash_nedbg: USB enumeration (finding nEDBG {SERIAL}) did not finish within 0.2 s", msg)
+        self.assertIn("flash: not changed", msg)
+        self.assertEqual(self.rec.ops, [])
+        self.no_watchdog_left()
+        self.exits.clear()
+        self.rec.unhang.clear()
+        self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        msg = self.fired(target=False)
+        self.assertIn("reset_nedbg: USB enumeration (finding nEDBG", msg)
+        self.assertNotIn("flash:", msg)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_a_list_that_hangs_is_6(self):
+        self.rec.hang = "enumerate"
+        for tool in ("flash", "reset"):
+            with self.subTest(tool):
+                self.exits.clear()
+                self.rec.unhang.clear()
+                self.run_cli(tool, "--list")
+                msg = self.fired(target=False)
+                self.assertIn(f"{tool}_nedbg: USB enumeration (--list) did not finish within 0.2 s", msg)
+                self.assertNotIn("flash:", msg)
+                self.assertEqual(self.rec.ops, [])
+                self.no_watchdog_left()
+
+    def test_a_list_within_the_limit_still_prints_and_leaves_no_watchdog(self):
+        rc, out, _ = self.run_cli("flash", "--list")
+        self.assertEqual((rc, out.split()[0], self.exits), (0, SERIAL, []))
+        self.no_watchdog_left()
+
+    def test_a_dry_run_starts_no_watchdog_and_touches_no_usb(self):
+        with mock.patch.object(cli, "_load", side_effect=AssertionError("USB touched")), \
+                mock.patch.object(cli, "Watchdog", side_effect=AssertionError("watchdog started")):
+            rc, _, err = self.flash("--dry-run", "--reset-after-flash")
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005", "--dry-run")
+            self.assertEqual(rc, 0, err)
+
+    # GPT review of bfca809, P2: an error being handled is not lost when its reset pulse / cleanup hangs
+    def test_a_reset_pulse_that_hangs_after_an_error_keeps_the_error(self):
+        self.rec.verify = False
+        self.rec.hang = "release"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("reset pulse after the error did not finish", msg)
+        self.assertIn("this was while handling the original error: verify FAILED", msg)
+        self.assertIn("flash: ERASED and rewritten but NOT verified", msg)
+        # already logged (flushed) before the hang, where the real os._exit would have cut it off
+        self.assertIn("[flash_nedbg] error: verify FAILED; cleaning up", self.stdout_at_exit[0])
+        self.no_watchdog_left()
+
+    def test_a_cleanup_that_hangs_after_an_error_keeps_the_error(self):
+        self.rec.write_fails = True
+        self.rec.hang = "disconnect"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("cleanup (end session / disconnect) did not finish", msg)
+        self.assertIn("this was while handling the original error: RuntimeError: write: timeout", msg)
+        self.assertIn("flash: ERASED", msg)
+        self.assertIn("[flash_nedbg] error: RuntimeError: write: timeout; cleaning up", self.stdout_at_exit[0])
+        self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])  # pulse sent, then the hang
+
+    def test_a_cleanup_that_hangs_after_success_quotes_no_error(self):
+        self.rec.hang = "disconnect"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("cleanup (end session / disconnect) did not finish", msg)
+        self.assertNotIn("original error", msg)
+        self.assertIn("flash: new image written, verified, FSIGN factory", msg)
+        self.assertNotIn("error:", self.stdout_at_exit[0])
 
     def test_steps_within_their_limit_never_fire_and_the_watchdog_stops(self):
         rc, _, err = self.flash("--reset-after-flash")
