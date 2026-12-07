@@ -481,6 +481,29 @@ class Cleanup(CliCase):
         self.assertIn("cleanup: end session failed", err)
         self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])
 
+    def test_an_error_log_line_that_cannot_be_written_does_not_skip_the_cleanup(self):
+        # GPT re-review of b8f4fc9: the "error: ...; cleaning up" line is the only print on the error path
+        # before the reset pulse; a closed stdout / broken pipe there must not skip the pulse or the cleanup
+        import builtins
+        for exc in (BrokenPipeError(32, "Broken pipe"), ValueError("I/O operation on closed file")):
+            with self.subTest(type(exc).__name__):
+                self.rec = Rec()
+                self.rec.verify = False
+
+                def fake_print(*args, **kw):
+                    if "cleaning up" in " ".join(map(str, args)):
+                        raise exc
+                    builtins.print(*args, **kw)
+
+                with mock.patch.object(cli, "print", fake_print, create=True):
+                    rc, out, err = self.flash()
+                self.assertEqual(rc, 3, err)
+                self.assertNotIn("cleaning up", out)
+                self.assertEqual(self.rec.names()[-4:], ["verify", "hold", "release", "disconnect"])
+                self.assertTrue(err.startswith("verify FAILED"), err)
+                self.assertIn("cleanup: reset pulse sent after the error", err)
+                self.assertIn("flash: ERASED and rewritten but NOT verified", err)
+
 
 class Protect(CliCase):
     """P1-2: --backup-before may not name the --hex file; P2-2: untested pymcuprog refused for flash."""
