@@ -16,7 +16,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import usb.core  # noqa: E402
 from intelhex import IntelHex  # noqa: E402
 
-from pkob4 import cli, gen4, ops  # noqa: E402
+from pkob4 import cli, gen4, ops, packs  # noqa: E402
 from pkob4.gen4 import Gen4Error, ReleaseError  # noqa: E402
 
 NAMES = ("SetSpeedFromDevice", "EnterTMOD_LV", "ExitTMOD", "GetDeviceID", "ReadProgmem",
@@ -67,6 +67,9 @@ class FakePk:
 
     def download(self, what, scr, params, data):
         self.calls.append(what)
+
+
+AK_TWO = ["dsPIC33AK512MPS512", "dsPIC33AK1024MPS614"]  # a --device that the tool pack supports but is not the chip
 
 
 def patched(identical=("dsPIC33AK512MPS512",), dev=DEV):
@@ -391,6 +394,33 @@ class ExitCodes(Base):
     def test_probe_clean_release_is_still_0(self):
         self.assertEqual(self.probe({"A": FakePk()}, "A")[0], 0)
 
+    def test_probe_device_picks_the_family_and_a_refused_name_touches_no_board(self):
+        def run(dev):
+            with mock.patch("pkob4.gen4.list_serials", return_value=["A"]), \
+                    mock.patch.object(ops, "open_tool") as op, \
+                    mock.patch.object(ops, "make_target", side_effect=RuntimeError("stop")) as mt,                     mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, ["dsPIC33CK1024MP710"], "fake")):
+                rc = self.run_cli(cli.reset_main, ["--list", "--probe", "--serial", "A", "--device", dev])[0]
+            return rc, op, mt
+        rc, op, mt = run("dsPIC33CK256MC005")
+        self.assertEqual(rc, 1)
+        op.assert_not_called()
+        rc, op, mt = run("dsPIC33CK1024MP710")
+        self.assertIs(mt.call_args.args[1], packs.CK)
+
+    def test_flash_with_a_refused_device_is_1_before_the_tool_is_opened(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".hex", delete=False) as fh:
+            fh.write(":00000001FF\n")
+        try:
+            for dev in ("dsPIC33CK64MC105", "dsPIC33CH512MP508"):
+                with self.subTest(device=dev), mock.patch.object(ops, "open_tool") as op, \
+                        mock.patch.object(cli, "_deps"):
+                    rc, _, err = self.run_cli(cli.main, ["flash", "--serial", "S", "--hex", fh.name, "--device", dev])
+                    self.assertEqual(rc, 1, err)
+                    self.assertIn(dev, err)
+                    op.assert_not_called()
+        finally:
+            os.unlink(fh.name)
+
     def test_negative_or_non_numeric_retry_is_1_for_every_tool(self):  # review round 2, P2-4
         hexf = self.tmp_hex()
         opened = []
@@ -508,7 +538,7 @@ class ExitCodes(Base):
 
     def test_flash_device_mismatch_refuses_before_the_chip_is_touched_and_lets_it_run(self):
         pk = FakePk()
-        with mock.patch.object(ops.Target, "program") as prog, mock.patch.object(ops.Target, "backup") as bk:
+        with mock.patch.object(ops.Target, "program") as prog, mock.patch.object(ops.Target, "backup") as bk,                 mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, AK_TWO, "fake")):
             rc, out, _ = self.run_cli(cli.flash_main, ["--serial", "S", "--hex", self.tmp_hex(),
                                                        "--device", "33AK1024MPS614", "--backup-before", "x.hex"], pk)
         self.assertEqual(rc, 3)
@@ -518,7 +548,7 @@ class ExitCodes(Base):
         self.assertEqual(pk.calls[-2:], ["ExitTMOD", "ReleaseMCLR"])  # nothing was erased: the old image runs again
 
     def test_udid_device_guard_mismatch_is_3_and_match_is_ok(self):
-        with mock.patch.object(ops.Target, "udid", return_value=(1, 2, 3, 4)):
+        with mock.patch.object(ops.Target, "udid", return_value=(1, 2, 3, 4)),                 mock.patch.object(ops.packs, "load_scripts", return_value=(SCR, AK_TWO, "fake")):
             rc, out, _ = self.run_cli(cli.udid_main, ["--serial", "S", "--device", "33AK1024MPS614", "--retry", "0"],
                                       FakePk())
             self.assertEqual(rc, 3)

@@ -21,10 +21,12 @@ FBTSEQ = (0x7F48D0, 0x7F40D0)
 class Target:
     """ICSP session: enter test mode on __enter__, exit + (optionally) release MCLR on __exit__."""
 
-    def __init__(self, pk, release=True, min_vdd_mv=2700):
+    def __init__(self, pk, release=True, min_vdd_mv=2700, family=None):
         self.pk, self.release, self.min_vdd = pk, release, min_vdd_mv
-        self.scr, self.identical, self.scripts_src = packs.load_scripts()
+        self.family = family or packs.AK
+        self.scr, self.identical, self.scripts_src = packs.load_scripts(self.family)
         self.devid = None
+        self.raw_id = None
         self.device = None
         self.in_tmod = False
         self.leave_error = None   # set if leaving ICSP / releasing MCLR failed (see leave())
@@ -44,12 +46,13 @@ class Target:
         try:
             self.pk.script("EnterTMOD_LV", self.scr["EnterTMOD_LV"])
             rx = self.pk.script("GetDeviceID", self.scr["GetDeviceID"])
-            self.devid = struct.unpack_from("<I", rx, 24)[0] & 0xFFFF
-            self.device = packs.load_devices().get(self.devid)
+            self.raw_id = struct.unpack_from("<I", rx, 24)[0]
+            self.devid = self.family.devid_from_raw(self.raw_id)
+            self.device = packs.load_devices(self.family).get(self.devid)
             if self.device:
                 same = {p.lower(): p for p in self.identical}  # edc names are upper-case (DSPIC33AK...)
                 if self.device["name"].lower() not in same:
-                    raise Gen4Error(f"{self.device['name']}: its scripts differ from {packs.REF_PROCESSOR} -- not supported yet")
+                    raise Gen4Error(f"{self.device['name']}: its scripts differ from {self.family.ref} -- not supported yet")
                 self.device = dict(self.device, name=same[self.device["name"].lower()])
         except BaseException as e:
             # `with` does not call __exit__ when __enter__ raises: ICSP is already entered (MCLR low),
@@ -290,3 +293,12 @@ def pulse_reset(pk, ms=50):
 
 def open_tool(serial, setup=True):
     return Pkob4(serial, setup)
+
+
+def make_target(pk, family=None, **kw):
+    """The ICSP session class for `family` (packs.AK when None): dsPIC33CK memory is 24-bit words at
+    PC addresses, so it has its own read / program / verify (ops_ck.CkTarget)."""
+    if family is packs.CK:
+        from .ops_ck import CkTarget
+        return CkTarget(pk, family=family, **kw)
+    return Target(pk, family=family or packs.AK, **kw)

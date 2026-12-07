@@ -27,7 +27,8 @@ build output -> flash -> reset by PKOB4 serial.
 .\reset_pkob4.cmd --list --probe --serial <SN>[,<SN>]   # identify by Device ID (RESETS those boards)
 ```
 From bash use the extension-less `flash_pkob4` / `reset_pkob4` / `read_udid_pkob4`.
-`--device` is optional everywhere: the chip is always identified from its Device ID (see "Device type" below).
+`--device` is optional for dsPIC33AK: the chip is always identified from its Device ID (see "Device type" below).
+**dsPIC33CK (experimental) needs `--device`** (any CK part name), because it selects the family before the target is touched (see "dsPIC33CK").
 Ignored legacy options: `--timeout --warm-timeout --cold-timeout --reset-device`.
 Any other option is refused (exit 1, nothing is done) -- including the removed Java options `--check-java --shutdown-boost --clean-java`, so an old caller fails loudly instead of resetting a board.
 Abbreviations are refused too (`--verb` for `--verbose`, `--fas` for `--fast`): spell every option out.
@@ -55,10 +56,41 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 - `flash_pkob4`: omit it and the detected device is printed (`target dsPIC33AK512MPS512 (...; auto-detected from the Device ID)`).
   Give it (`dsPIC33AK512MPS512` or `33AK512MPS512`, any case) as a **guard**: if the Device ID names another chip the flash is
   refused (exit 3) before anything is erased, and the target is released so the old image keeps running. Use it to stop an image
-  built for one chip from going onto a swapped DIM.
+  built for one chip from going onto a swapped DIM. A name that is not a supported part of the installed tool pack (a typo) is
+  refused with exit 1 before the PKOB4 is opened.
 - `read_udid_pkob4`: the same optional guard.
 - `reset_pkob4`: **`--device` is accepted and not checked.** A reset is an MCLR pulse that needs no device (the old exe needed a
   token only because the Java IPECMDBoost it drove did), so a wrong `-Device` after a DIM swap can no longer fail a reset.
+
+## dsPIC33CK (flash / UDID / probe) -- EXPERIMENTAL
+**Experimental until it has been verified on a dsPIC33CK board** (config page erase / write / read-back, boot after a flash).
+Everything below is tested against a fake chip only; do not treat dsPIC33CK as supported yet.
+
+Even `EnterTMOD_LV` and `GetDeviceID` are family scripts, so the family must be known before the first byte goes to
+the target. It is taken from the `--device` **name**: `dsPIC33AK...` / `33AK...` = dsPIC33AK, `dsPIC33CK...` / `33CK...` =
+dsPIC33CK, any case; no `--device` = dsPIC33AK (as before). Within the family the chip is still identified from its Device ID,
+and a `--device` naming another chip of the family is refused as for dsPIC33AK.
+- `--device` must name a part of the installed PKOB4 tool pack that has the family's reference scripts (dsPIC33AK: the 150
+  parts with dsPIC33AK512MPS512's; dsPIC33CK: the 84 MP / MPS / MPT parts with dsPIC33CK1024MP710's). Any other name -- a typo,
+  a part that does not exist, the dsPIC33CK **MC** parts (different `EnterTMOD_LV` / `EraseChip`), a non-AK/CK part -- is
+  refused with exit 1 before the PKOB4 is opened. Only if the tool pack cannot be read is the prefix alone used (the
+  operation then fails on the missing pack, exit 2). (The EV08P02A, dsPIC33CK256MC005, is an nEDBG board anyway.)
+- **Limit:** the name cannot prove the chip's family before the first ICSP script, because asking the chip
+  (`EnterTMOD_LV` + `GetDeviceID`) already uses the named family's scripts. A dsPIC33CK name on a dsPIC33AK board (or the reverse)
+  sends the other family's ICSP entry; the Device ID check after it then refuses (measured once, CK scripts on a
+  dsPIC33AK512MPS512 board: Device ID 0x0000, exit 3, board released and fine afterwards) -- an observation, not a guarantee.
+- `flash_pkob4`: **single-partition chips only.** Single or dual partition is the application's choice; this tool only knows the
+  single-partition memory map (config words and FSIGN at the top of flash). So before anything is erased it reads the chip's
+  FBOOT and refuses a chip in a dual-partition mode (BTMODE != SINGLE; the field and its SINGLE value are read from the DFP,
+  a part without FBOOT has one partition), even when the HEX has no FBOOT. Also refused before any erase: a HEX whose FBOOT
+  differs from the chip's (changing the mode would need WriteFBOOT), a dual-partition image (data at PC >= 0x400000), and a
+  HEX whose FSIGN double-word is not blank / factory.
+- FSIGN (the hidden ROM boot flag, PC 0xAFF14 on the CK1024): the full flash uses EraseChip(0), which puts it back to 0xFF7FFF,
+  and reads it back after programming. FSIGN in the HEX may be absent, blank or factory (as `--backup-before` saves it): it is
+  never written and left out of the HEX verify (its own read-back must give 0xFF7FFF), so a backup flashes back as it is; any
+  other value, or a non-blank word next to it in the same double-word, is refused. That neighbour word is verified as usual. `--fast` page-erases program pages only, refuses when the config words differ, and refuses
+  a chip whose FSIGN is not factory (a page erase cannot repair it: flash without `--fast`). `--debug` is dsPIC33AK only.
+- `read_udid_pkob4`: prints the 5 UDID words. `reset_pkob4 --list --probe --device <CK part>` probes CK boards.
 
 ## Debugger (prototype): `pkob4_cli.py dbg`
 Stop the running chip and read or write its SFRs and RAM, without `mdb` or Java. Only dsPIC33AK. It was verified on a dsPIC33AK512MPS512

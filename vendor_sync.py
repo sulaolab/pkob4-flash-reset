@@ -16,7 +16,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNTIME = ["pkob4/__init__.py", "pkob4/cli.py", "pkob4/gen4.py", "pkob4/ops.py", "pkob4/packs.py", "pkob4/dbg.py",
+RUNTIME = ["pkob4/__init__.py", "pkob4/cli.py", "pkob4/gen4.py", "pkob4/ops.py", "pkob4/ops_ck.py", "pkob4/packs.py",
+           "pkob4/dbg.py",
            "pkob4_cli.py", "requirements.txt",
            "flash_pkob4.cmd", "reset_pkob4.cmd", "read_udid_pkob4.cmd",
            "flash_pkob4", "reset_pkob4", "read_udid_pkob4"]

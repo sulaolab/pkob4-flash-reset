@@ -158,6 +158,33 @@ class GitAttributes(unittest.TestCase):
         self.assertEqual(self.run_sync("--check")[0], 0)
 
 
+class RuntimeFiles(unittest.TestCase):
+    """Every module the tool imports must be vendored: a vendored copy without one fails at run time
+    (ImportError on the first CK flash), not at --check, unless RUNTIME lists it."""
+
+    def test_runtime_lists_every_package_module_and_the_cli(self):
+        mods = sorted("pkob4/" + f for f in os.listdir(os.path.join(ROOT, "pkob4")) if f.endswith(".py"))
+        self.assertEqual(sorted(r for r in vendor_sync.RUNTIME if r.startswith("pkob4/")), mods)
+        self.assertIn("pkob4/ops_ck.py", vendor_sync.RUNTIME)
+        self.assertEqual(len(vendor_sync.RUNTIME), 15)
+        for r in vendor_sync.RUNTIME:
+            self.assertTrue(os.path.isfile(os.path.join(ROOT, r)), r)
+
+    def test_check_reports_a_runtime_file_missing_from_the_copy(self):
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(vendor_sync, "attrs_from_git", return_value=None):
+            dest = os.path.join(tmp, "buildtools", "_flash_reset_tools")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(vendor_sync.main([dest]), 0)
+                self.assertEqual(vendor_sync.main([dest, "--check"]), 0)
+            os.unlink(os.path.join(dest, "pkob4", "ops_ck.py"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = vendor_sync.main([dest, "--check"])
+            self.assertEqual(rc, 1)
+            self.assertIn("MISSING  pkob4/ops_ck.py", out.getvalue())
+
+
 @unittest.skipUnless(shutil.which("git"), "git not installed")
 class GitAttributesViaGit(unittest.TestCase):
     """The same questions answered by `git check-attr` itself (the authority): inside a real work tree
