@@ -39,14 +39,31 @@ exit codes (as flash_pkob4)
   5 unexpected exception (or interrupted)
   6 the target may have been left held in reset / in programming mode: the reset release, the end of
     the session or the stop of a partly started session failed, either after the operation succeeded
-    or while an error was being handled (the message then quotes that error first). Replug the
-    Curiosity Nano USB.
+    or while an error was being handled (the message then quotes that error first). Also when a USB
+    step did not come back within its limit (see STEP_LIMIT): the process is then ended at once so
+    that the USB handle closes, without the usual cleanup. Replug the Curiosity Nano USB.
+
+USB steps that do not come back: pyedbglib can wait on the nEDBG with no end (seen once on EV08P02A,
+2026-12-07: more than 7 minutes after the backup, cause unknown). Python cannot interrupt a thread that
+is blocked in hidapi, so a watchdog thread ends the whole process (exit 6) when one step -- the USB
+enumeration (also for --list), connect, Device ID, backup, erase, write, verify, FSIGN read-back, reset,
+cleanup -- takes longer than its limit. The message names the step, its limit and what is in the flash
+at that point. When an error is being handled (reset pulse, cleanup), that error is logged (stdout,
+flushed) before the handling starts, and the watchdog message quotes it too, so a hang there does not
+lose it. A dry run (--dry-run without --list) starts no watchdog and touches no USB.
+Not covered (by design, for now): a hang in native code that keeps the Python GIL stops the watchdog
+thread too (the process then hangs as before: end it by PID); after an exit 6 the temporary HEX
+(nedbg_*.hex in the temp directory) is left behind, the --backup-before file may be missing, partly
+written or an older file of that name (do not use it), and the target's reset / programming state is
+not known (replug).
 """
 import argparse
+import contextlib
 import logging
 import os
 import sys
 import tempfile
+import threading
 import time
 
 from . import hexprep, parts
@@ -80,6 +97,82 @@ class Fail(Exception):
     def __init__(self, code, msg):
         super().__init__(msg)
         self.code = code
+
+
+# Seconds one USB step may take before the watchdog ends the process (exit 6). "long" is for the steps
+# that move the whole flash (backup, write, verify: 13-36 s each on EV08P02A), "short" for the rest
+# (connect 2-3 s, erase about 1 s). Both are far above what was measured, so that a slow USB hub is
+# not cut off; they exist to end a hang, not to time the board.
+STEP_LIMIT = {"short": 60.0, "long": 300.0}
+
+
+def _hard_exit(code, msg):
+    """End the process now: the thread that waits on USB cannot be interrupted, and the process exit is
+    what closes the HID handle. (A seam for the tests.)"""
+    try:
+        sys.stderr.write(msg + "\n")
+        sys.stderr.flush()
+    finally:
+        os._exit(code)
+
+
+class Watchdog:
+    """One daemon thread for one operation. `with wd.step(name, kind):` arms it for that step; when the
+    step is still running after STEP_LIMIT[kind] seconds, _hard_exit(6, ...) is called once. note() gives
+    what is in the flash at that moment (or None). `cause` is the error being handled, if any: the
+    message quotes it. target=False is a step before any target contact (the USB enumeration)."""
+
+    def __init__(self, prog, note=lambda: None):
+        self.prog, self.note = prog, note
+        self.cause = None
+        self._cv = threading.Condition()
+        self._step = None  # (name, limit, deadline, target)
+        self._closed = False
+        self._thread = threading.Thread(target=self._watch, name="nedbg-watchdog", daemon=True)
+        self._thread.start()
+
+    @contextlib.contextmanager
+    def step(self, name, kind="short", target=True):
+        limit = STEP_LIMIT[kind]
+        with self._cv:
+            outer = self._step
+            self._step = (name, limit, time.monotonic() + limit, target)
+            self._cv.notify()
+        try:
+            yield
+        finally:
+            with self._cv:
+                self._step = outer
+                self._cv.notify()
+
+    def close(self):
+        with self._cv:
+            self._closed = True
+            self._cv.notify()
+        self._thread.join(5)
+
+    def _watch(self):
+        with self._cv:
+            while not self._closed:
+                if self._step is None:
+                    self._cv.wait()
+                    continue
+                name, limit, deadline, target = self._step
+                left = deadline - time.monotonic()
+                if left > 0:
+                    self._cv.wait(left)
+                    continue
+                bits = [f"{self.prog}: {name} did not finish within {limit:g} s (the nEDBG does not answer on "
+                        f"USB): the process ends now so that the USB handle closes; no cleanup was done"]
+                if self.cause:
+                    bits.append(f"this was while handling the original error: {self.cause}")
+                note = self.note()
+                if note:
+                    bits.append(note)
+                bits.append(HELD if target else
+                            "the target was not contacted; replug the Curiosity Nano USB")
+                _hard_exit(LEAVE_FAILED, "; ".join(bits))
+                return
 
 
 def _parser(prog, flash):
@@ -186,8 +279,13 @@ def _tools(Backend):
     return [(t.serial_number or "", t.product_string or "") for t in Backend.get_available_hid_tools("", TOOL_NAME)]
 
 
-def _list(Backend):
-    tools = _tools(Backend)
+def _list(prog, Backend):
+    wd = Watchdog(prog)
+    try:
+        with wd.step("USB enumeration (--list)", target=False):
+            tools = _tools(Backend)
+    finally:
+        wd.close()
     if not tools:
         raise Fail(FAILED, "no nEDBG connected")
     for sn, prod in tools:
@@ -303,12 +401,25 @@ def _run(prog, a, part, body, vers, state=None):
     log = lambda m: print(f"[{prog}] {m}", flush=True)
     mods = _load()
     t0 = time.monotonic()
-    s = Session(mods, a.serial, part, log, vers)  # checks only: nothing is open if this raises
-    s.state = state
+    made = []  # the Session once made: the watchdog's flash note follows its state
+    wd = Watchdog(prog, lambda: FLASH_STATE.get(made[0].state if made else state))
+    try:
+        with wd.step(f"USB enumeration (finding nEDBG {a.serial})", target=False):
+            s = Session(mods, a.serial, part, log, vers)  # checks only: nothing is open if this raises
+        s.state, s.wd = state, wd
+        made.append(s)
+        return _run_session(s, a, part, body, log, t0)
+    finally:
+        wd.close()
+
+
+def _run_session(s, a, part, body, log, t0):
     err, rc, pulse = None, None, None
     try:
-        s.open()
-        dev = s.device_id()
+        with s.wd.step("connect / start session"):
+            s.open()
+        with s.wd.step("Device ID read"):
+            dev = s.device_id()
         if dev != part.device_id:
             raise Fail(FAILED, f"Device ID 0x{dev:04X} is not {part.name} (0x{part.device_id:04X}): nothing was written")
         log(f"target {part.name} (Device Id 0x{dev:04X}) on nEDBG {a.serial}")
@@ -316,13 +427,23 @@ def _run(prog, a, part, body, vers, state=None):
     except BaseException as e:  # noqa: B902 -- KeyboardInterrupt too: the cleanup must still run
         err = e if isinstance(e, Fail) else Fail(UNEXPECTED, "interrupted") if isinstance(e, KeyboardInterrupt) \
             else Fail(FAILED, f"{type(e).__name__}: {e}")
+        # kept before the reset pulse / cleanup: if one of them hangs, the watchdog's exit must not lose the
+        # error that started it. The watchdog message quotes it, and the log line (stdout, flushed) has it
+        # already; the final message on stderr is unchanged and repeats it with the cleanup results.
+        s.wd.cause = str(err)
+        try:
+            log(f"error: {err}; cleaning up")
+        except (OSError, ValueError):  # a closed stdout / broken pipe: the diagnostic must not skip the cleanup
+            pass
         if err.code != LEAVE_FAILED and s.active:  # let the target run again (the old image, if still there)
             try:
-                s.release()
+                with s.wd.step("reset pulse after the error"):
+                    s.release()
                 pulse = "reset pulse sent after the error"
             except Exception as e2:
                 pulse = e2
-    cleanup = s.cleanup()
+    with s.wd.step("cleanup (end session / disconnect)"):
+        cleanup = s.cleanup()
     severe = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if sev]
     minor = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if not sev]
     flash_note = FLASH_STATE.get(s.state)
@@ -354,7 +475,7 @@ def flash_main(argv):
     ap = _parser("flash_nedbg", True)
     a, part = _parse(ap, argv, True)
     if a.list:
-        return _list(_load()[0])
+        return _list(ap.prog, _load()[0])
     if a.backup_before and _same_file(a.hex, a.backup_before):
         raise Fail(USAGE_ERR, f"flash_nedbg: --backup-before {a.backup_before} is the --hex file itself: it would be "
                               f"overwritten by the read-back; refused, nothing was done")
@@ -381,25 +502,31 @@ def flash_main(argv):
         def body(s, log):
             if a.backup_before:
                 t = time.monotonic()
-                s.write_hex_file(a.backup_before, s.b.read_memory("flash"))
+                with s.wd.step("backup read", "long"):
+                    s.write_hex_file(a.backup_before, s.b.read_memory("flash"))
                 log(f"backup -> {a.backup_before} ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
             s.state = "erasing"
-            s.b.erase()
+            with s.wd.step("bulk erase"):
+                s.b.erase()
             s.state = "erased"
             log(f"bulk erase ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
-            s.b.write_hex_to_target(tmp)
+            with s.wd.step("write", "long"):
+                s.b.write_hex_to_target(tmp)
             s.state = "written"
             log(f"write ({time.monotonic() - t:.1f} s); FSIGN {how}")
             t = time.monotonic()
-            if not s.b.verify_hex(tmp):
+            with s.wd.step("verify", "long"):
+                same = s.b.verify_hex(tmp)
+            if not same:
                 raise Fail(FAILED, "verify FAILED")
             s.state = "verified"
             log(f"verify PASS ({time.monotonic() - t:.1f} s)")
             base = part.fsign_hex & ~0xF  # one aligned 16-byte read (4 words)
             try:
-                data = s.b.read_memory("flash", base, 16)[0].data
+                with s.wd.step("FSIGN read-back"):
+                    data = s.b.read_memory("flash", base, 16)[0].data
                 got = hexprep.word_at(data, part.fsign_hex - base)
             except Exception as e:
                 raise Fail(FAILED, f"FSIGN read-back FAILED ({type(e).__name__}: {e}): FSIGN not known")
@@ -419,7 +546,8 @@ def flash_main(argv):
 
 def _release(s, log):
     try:
-        s.release()
+        with s.wd.step("reset / release"):
+            s.release()
     except Exception as e:
         raise Fail(LEAVE_FAILED, f"reset / release failed ({type(e).__name__}: {e}): {HELD}")
     log("reset released (the tool does not check that the firmware starts: see the console)")
@@ -429,7 +557,7 @@ def reset_main(argv):
     ap = _parser("reset_nedbg", False)
     a, part = _parse(ap, argv, False)
     if a.list:
-        return _list(_load()[0])
+        return _list(ap.prog, _load()[0])
     vers = _check_versions("reset_nedbg", False, a.dry_run)
     if a.dry_run:
         print(f"[reset_nedbg] dry run: would reset {part.name} on nEDBG {a.serial} (Device ID checked first). "

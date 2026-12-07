@@ -10,6 +10,7 @@ import io
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -70,7 +71,17 @@ class Rec:
         self.disconnect_fails = False
         self.written = None
         self.backup = None
+        self.hang = None                # an op name that never comes back until `unhang` is set
+        self.unhang = threading.Event()
+        self.slow = {}                  # op name -> seconds it takes (real time)
         rec = self
+
+        def stall(op):
+            if op in rec.slow:
+                threading.Event().wait(rec.slow[op])
+            if rec.hang == op:
+                rec.unhang.wait(5)
+                raise RuntimeError(f"{op}: unblocked by the test")
 
         class Tool:
             def __init__(self, sn):
@@ -101,6 +112,7 @@ class Rec:
 
             @staticmethod
             def get_available_hid_tools(serial_substr, tool_name):
+                stall("enumerate")
                 return [Tool(s) for s in rec.tools]
 
             def connect_to_tool(self, conn):
@@ -129,6 +141,7 @@ class Rec:
 
             def erase(self):
                 rec.ops.append(("erase",))
+                stall("erase")
                 if rec.erase_raises is not None:
                     raise rec.erase_raises
                 if rec.erase_fails:
@@ -136,6 +149,7 @@ class Rec:
 
             def write_hex_to_target(self, path):
                 rec.ops.append(("write",))
+                stall("write")
                 if rec.write_fails:
                     raise RuntimeError("write: timeout")
                 ih = IntelHex()
@@ -148,6 +162,7 @@ class Rec:
 
             def read_memory(self, name, offset=0, numbytes=0):
                 rec.ops.append(("read", name, offset, numbytes))
+                stall("read" if numbytes else "backup")
                 if numbytes and rec.fsign_read_fails:
                     raise RuntimeError("read: no response")
                 data = bytearray([0xFF] * (numbytes or 32))
@@ -161,6 +176,7 @@ class Rec:
 
             def release_from_reset(self):
                 rec.ops.append(("release",))
+                stall("release")
                 if rec.release_fails:
                     raise RuntimeError("release: tool gone")
                 if rec.real_flags:  # pymcuprog ends the session after a release
@@ -181,6 +197,7 @@ class Rec:
                 if rec.real_flags and not self.connected_to_tool:
                     return
                 rec.ops.append(("disconnect",))
+                stall("disconnect")
                 if rec.disconnect_fails:  # pymcuprog: the housekeeping end fails, the handle stays open
                     raise RuntimeError("housekeeping end failed")
                 if rec.real_flags:
@@ -464,6 +481,29 @@ class Cleanup(CliCase):
         self.assertIn("cleanup: end session failed", err)
         self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])
 
+    def test_an_error_log_line_that_cannot_be_written_does_not_skip_the_cleanup(self):
+        # GPT re-review of b8f4fc9: the "error: ...; cleaning up" line is the only print on the error path
+        # before the reset pulse; a closed stdout / broken pipe there must not skip the pulse or the cleanup
+        import builtins
+        for exc in (BrokenPipeError(32, "Broken pipe"), ValueError("I/O operation on closed file")):
+            with self.subTest(type(exc).__name__):
+                self.rec = Rec()
+                self.rec.verify = False
+
+                def fake_print(*args, **kw):
+                    if "cleaning up" in " ".join(map(str, args)):
+                        raise exc
+                    builtins.print(*args, **kw)
+
+                with mock.patch.object(cli, "print", fake_print, create=True):
+                    rc, out, err = self.flash()
+                self.assertEqual(rc, 3, err)
+                self.assertNotIn("cleaning up", out)
+                self.assertEqual(self.rec.names()[-4:], ["verify", "hold", "release", "disconnect"])
+                self.assertTrue(err.startswith("verify FAILED"), err)
+                self.assertIn("cleanup: reset pulse sent after the error", err)
+                self.assertIn("flash: ERASED and rewritten but NOT verified", err)
+
 
 class Protect(CliCase):
     """P1-2: --backup-before may not name the --hex file; P2-2: untested pymcuprog refused for flash."""
@@ -633,6 +673,174 @@ class Reset(CliCase):
         rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
         self.assertEqual(rc, 3)
         self.assertIn("Device ID 0x1234", err)
+
+
+class Watchdog(CliCase):
+    """A USB step that does not come back ends the process (exit 6) after its limit (review D4)."""
+
+    def setUp(self):
+        super().setUp()
+        self.exits = []
+        self.stdout_at_exit = []  # what was logged (stdout, flushed) when the process would have ended
+
+        def hard_exit(code, msg):  # the real one is os._exit: record, and let the blocked step go on
+            self.exits.append((code, msg))
+            self.stdout_at_exit.append(getattr(sys.stdout, "getvalue", lambda: "")())
+            self.rec.unhang.set()
+
+        for p in (mock.patch.object(cli, "_hard_exit", hard_exit),
+                  mock.patch.dict(cli.STEP_LIMIT, {"short": 0.2, "long": 0.2})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def fired(self, target=True):
+        self.assertEqual(len(self.exits), 1, self.exits)
+        code, msg = self.exits[0]
+        self.assertEqual(code, cli.LEAVE_FAILED)
+        self.assertIn("no cleanup was done", msg)
+        if target:
+            self.assertIn(cli.HELD, msg)
+        else:
+            self.assertNotIn(cli.HELD, msg)
+            self.assertIn("the target was not contacted; replug the Curiosity Nano USB", msg)
+        return msg
+
+    def no_watchdog_left(self):
+        self.assertFalse([t for t in threading.enumerate() if t.name == "nedbg-watchdog" and t.is_alive()])
+
+    def test_an_erase_that_hangs_ends_the_process_with_6_and_says_the_flash_is_unknown(self):
+        self.rec.hang = "erase"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("flash_nedbg: bulk erase did not finish within 0.2 s", msg)
+        self.assertIn("flash: UNKNOWN", msg)
+        self.no_watchdog_left()
+
+    def test_a_backup_that_hangs_says_nothing_was_erased(self):
+        self.rec.hang = "backup"
+        self.flash("--backup-before", os.path.join(self.tmp, "b.hex"))
+        msg = self.fired()
+        self.assertIn("backup read did not finish", msg)
+        self.assertIn("flash: not changed", msg)
+        self.assertNotIn("erase", self.rec.names())
+
+    def test_a_write_that_hangs_says_the_old_firmware_is_gone(self):
+        self.rec.hang = "write"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("write did not finish", msg)
+        self.assertIn("flash: ERASED", msg)
+
+    def test_a_reset_release_that_hangs_is_6_without_a_flash_note(self):
+        self.rec.hang = "release"
+        self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        msg = self.fired()
+        self.assertIn("reset_nedbg: reset / release did not finish", msg)
+        self.assertNotIn("flash:", msg)
+        self.no_watchdog_left()
+
+    # GPT review of bfca809, P1: the USB enumeration (inside Session(), and --list) is watched too
+    def test_a_usb_enumeration_that_hangs_is_6_before_any_target_contact(self):
+        self.rec.hang = "enumerate"
+        self.flash("--backup-before", os.path.join(self.tmp, "b.hex"))
+        msg = self.fired(target=False)
+        self.assertIn(f"flash_nedbg: USB enumeration (finding nEDBG {SERIAL}) did not finish within 0.2 s", msg)
+        self.assertIn("flash: not changed", msg)
+        self.assertEqual(self.rec.ops, [])
+        self.no_watchdog_left()
+        self.exits.clear()
+        self.rec.unhang.clear()
+        self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        msg = self.fired(target=False)
+        self.assertIn("reset_nedbg: USB enumeration (finding nEDBG", msg)
+        self.assertNotIn("flash:", msg)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_a_list_that_hangs_is_6(self):
+        self.rec.hang = "enumerate"
+        for tool in ("flash", "reset"):
+            with self.subTest(tool):
+                self.exits.clear()
+                self.rec.unhang.clear()
+                self.run_cli(tool, "--list")
+                msg = self.fired(target=False)
+                self.assertIn(f"{tool}_nedbg: USB enumeration (--list) did not finish within 0.2 s", msg)
+                self.assertNotIn("flash:", msg)
+                self.assertEqual(self.rec.ops, [])
+                self.no_watchdog_left()
+
+    def test_a_list_within_the_limit_still_prints_and_leaves_no_watchdog(self):
+        rc, out, _ = self.run_cli("flash", "--list")
+        self.assertEqual((rc, out.split()[0], self.exits), (0, SERIAL, []))
+        self.no_watchdog_left()
+
+    def test_a_dry_run_starts_no_watchdog_and_touches_no_usb(self):
+        with mock.patch.object(cli, "_load", side_effect=AssertionError("USB touched")), \
+                mock.patch.object(cli, "Watchdog", side_effect=AssertionError("watchdog started")):
+            rc, _, err = self.flash("--dry-run", "--reset-after-flash")
+            self.assertEqual(rc, 0, err)
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005", "--dry-run")
+            self.assertEqual(rc, 0, err)
+
+    # GPT review of bfca809, P2: an error being handled is not lost when its reset pulse / cleanup hangs
+    def test_a_reset_pulse_that_hangs_after_an_error_keeps_the_error(self):
+        self.rec.verify = False
+        self.rec.hang = "release"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("reset pulse after the error did not finish", msg)
+        self.assertIn("this was while handling the original error: verify FAILED", msg)
+        self.assertIn("flash: ERASED and rewritten but NOT verified", msg)
+        # already logged (flushed) before the hang, where the real os._exit would have cut it off
+        self.assertIn("[flash_nedbg] error: verify FAILED; cleaning up", self.stdout_at_exit[0])
+        self.no_watchdog_left()
+
+    def test_a_cleanup_that_hangs_after_an_error_keeps_the_error(self):
+        self.rec.write_fails = True
+        self.rec.hang = "disconnect"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("cleanup (end session / disconnect) did not finish", msg)
+        self.assertIn("this was while handling the original error: RuntimeError: write: timeout", msg)
+        self.assertIn("flash: ERASED", msg)
+        self.assertIn("[flash_nedbg] error: RuntimeError: write: timeout; cleaning up", self.stdout_at_exit[0])
+        self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])  # pulse sent, then the hang
+
+    def test_a_cleanup_that_hangs_after_success_quotes_no_error(self):
+        self.rec.hang = "disconnect"
+        self.flash()
+        msg = self.fired()
+        self.assertIn("cleanup (end session / disconnect) did not finish", msg)
+        self.assertNotIn("original error", msg)
+        self.assertIn("flash: new image written, verified, FSIGN factory", msg)
+        self.assertNotIn("error:", self.stdout_at_exit[0])
+
+    def test_steps_within_their_limit_never_fire_and_the_watchdog_stops(self):
+        rc, _, err = self.flash("--reset-after-flash")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.exits, [])
+        self.no_watchdog_left()
+
+    def test_the_real_exit_ends_a_process_whose_main_thread_is_blocked(self):
+        import subprocess
+        code = ("import threading, nedbg.cli as c; c.STEP_LIMIT['short'] = 0.2; "
+                "w = c.Watchdog('flash_nedbg', lambda: 'flash: not changed (nothing was erased)'); "
+                "cm = w.step('connect / start session'); cm.__enter__(); threading.Event().wait(20); print('not ended')")
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        p = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=15)
+        self.assertEqual(p.returncode, cli.LEAVE_FAILED, p.stderr)
+        self.assertNotIn("not ended", p.stdout)
+        self.assertIn("connect / start session did not finish within 0.2 s", p.stderr)
+        self.assertIn("flash: not changed", p.stderr)
+
+    def test_a_write_is_held_to_the_long_limit_and_an_erase_to_the_short_one(self):
+        cli.STEP_LIMIT.update(short=0.2, long=30)
+        self.rec.slow = {"write": 0.5}
+        rc, _, err = self.flash()
+        self.assertEqual((rc, self.exits), (0, []), err)
+        self.rec.slow = {"erase": 0.5}
+        self.flash()
+        self.assertIn("bulk erase did not finish within 0.2 s", self.fired())
 
 
 class HexPrep(unittest.TestCase):
