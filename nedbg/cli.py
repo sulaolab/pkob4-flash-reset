@@ -431,7 +431,10 @@ def _run_session(s, a, part, body, log, t0):
         # error that started it. The watchdog message quotes it, and the log line (stdout, flushed) has it
         # already; the final message on stderr is unchanged and repeats it with the cleanup results.
         s.wd.cause = str(err)
-        log(f"error: {err}; cleaning up")
+        try:
+            log(f"error: {err}; cleaning up")
+        except (OSError, ValueError):  # a closed stdout / broken pipe: the diagnostic must not skip the cleanup
+            pass
         if err.code != LEAVE_FAILED and s.active:  # let the target run again (the old image, if still there)
             try:
                 with s.wd.step("reset pulse after the error"):
