@@ -52,7 +52,8 @@ cleanup fails too, the exit is 6 (not retried) and the message quotes the origin
 ## Device type (`--device`)
 The PKOB4 does not know which chip is on the DIM (it only knows the base board; its firmware reply, USB strings and
 `scripts.xml` carry no target name). The only firmware-independent source is the **Device ID read over ICSP**
-(~0.3 s, resets the target); the name is looked up in the installed DFPs. So `--device` is never needed:
+(~0.3 s, resets the target); the name is looked up in the installed DFPs. So for dsPIC33AK `--device` is never needed
+(dsPIC33CK needs it to select the family, see "dsPIC33CK"):
 - `flash_pkob4`: omit it and the detected device is printed (`target dsPIC33AK512MPS512 (...; auto-detected from the Device ID)`).
   Give it (`dsPIC33AK512MPS512` or `33AK512MPS512`, any case) as a **guard**: if the Device ID names another chip the flash is
   refused (exit 3) before anything is erased, and the target is released so the old image keeps running. Use it to stop an image
@@ -66,7 +67,8 @@ The PKOB4 does not know which chip is on the DIM (it only knows the base board; 
 **Verified on one board:** ck-ev97 (dsPIC33CK1024MP710, EV97U97A DIM, single partition), 2026-12-07, tool at 21a763a:
 `read_udid_pkob4` and `reset_pkob4 --list --probe` (Device ID 0xA065); full flash with `--backup-before` (EraseChip, 31542
 instructions + 15 config words, verify PASS, FSIGN read back 0xFF7FFF) and the board booted (console banner); the backup
-flashed back the same way (18 config words); `--fast` (31 pages) after it; every run exit 0, no Java process started. The
+flashed back the same way (18 config words); `--fast` (31 pages) after it; every run exit 0; LED checked by eye. The full
+flash ran under `java_watch`: no Java process started (the other runs were not watched). The
 other dsPIC33CK parts are taken on the identity of their scripts and DFP memory map, not on hardware. Not exercised on
 hardware: the refusals (dual-partition FBOOT, bad FSIGN, `--fast` on a chip with a bad FSIGN) -- those are tested against a
 fake chip only.
