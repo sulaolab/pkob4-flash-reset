@@ -151,14 +151,16 @@ programming scripts. No Java and no MPLAB X tool process.
     flash_nedbg --list                                         # connected nEDBG serials (no target contact)
 
 - Options: `--serial` (the nEDBG USB serial, in full), `--device` (required), `--hex`, `--reset-after-flash`,
-  `--backup-before OUT.hex` (read the whole flash first), `--dry-run` (check the arguments, the HEX and the DFP;
-  nothing is sent), `--verbose`. No abbreviations; an unknown option is exit 1. The exit codes are the ones above
+  `--backup-before OUT.hex` (read the whole flash first; it may not name the `--hex` file -- relative / absolute
+  path, letter case and links are compared -- or exit 1 before USB), `--dry-run` (check the arguments, the HEX
+  and the DFP; nothing is sent), `--allow-untested-pymcuprog`, `--verbose`. No abbreviations; an unknown option is exit 1. The exit codes are the ones above
   (0 / 1 / 2 / 3 / 5 / 6).
 - Python: `NEDBG_PYTHON`, else `PKOB4_PYTHON`, else `python`. Install `requirements-nedbg.txt` into a venv of
   its own and point `NEDBG_PYTHON` at it, so that pymcuprog's dependencies never change the PKOB4 tool's
   Python. The PKOB4 tool does not import pymcuprog.
 - Versions: pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 are pinned; they are the versions checked on the
-  board. Another version runs, with a warning. Each operation starts by printing the pymcuprog / pyedbglib
+  board. `flash_nedbg` refuses another version (exit 1, before USB) unless `--allow-untested-pymcuprog` is
+  given, and then warns; `reset_nedbg` only warns. A missing package is exit 2. Each operation starts by printing the pymcuprog / pyedbglib
   versions, the DFP (folder and version) and where the device info came from.
 - Board selection: `--serial` is required and must be the full serial. pyedbglib itself matches a serial
   *suffix*, so the serial must also be the suffix of exactly one connected nEDBG. Otherwise the result is
@@ -175,12 +177,17 @@ programming scripts. No Java and no MPLAB X tool process.
     The DFP values are first checked:
     - program memory must be whole 1024-word erase pages and 128-word rows;
     - FSIGN must lie inside the configuration-word area (0x2BF00-0x2BFFF) and on a double-word boundary;
-    - pymcuprog's write size must be one double-word.
+    - pymcuprog's write size must be one double-word;
+    - the values must be the bench-verified ones (`parts.VERIFIED`, from `dsPIC33CK-MC_DFP` 1.11.412: Device ID
+      0xA272, program memory 0x2C000, configuration area from 0x2BF00, 1024-word page, 128-word row, FSIGN
+      0x2BF14 = 0xFF7FFF). A later DFP that changes any of them is refused until it is checked on a board.
 
     Why the double-word matters: dsPIC33CK flash is written in ECC double-words, and a double-word can be
     written only once after an erase. A part that fails these checks gives exit 3. If a future pymcuprog
-    ships its own device info for the part, that definition is used and never replaced, but only when its
-    Device ID and size agree with the DFP. If they disagree, the result is exit 3.
+    ships its own device info for the part, that definition is used and never replaced, but only when every
+    field the flow depends on (`parts.DEPENDS`: Device ID, size, flash address, page / write / read size,
+    isolated erase, chip-erase effect, architecture, interface) agrees with the values built from the DFP.
+    If one differs or is missing, the result is exit 3.
   - the DFP scripts path (`scripts/<part>/`).
   - **FSIGN** (PC 0x2BF14, factory 0xFF7FFF). The ROM does not boot the chip without it. An XC-DSC HEX does
     not carry it and pymcuprog's bulk erase leaves it blank. `flash_nedbg` therefore adds the factory
@@ -191,6 +198,14 @@ programming scripts. No Java and no MPLAB X tool process.
 - `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
   erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
   the target gets a reset pulse. If that pulse fails too, the exit code is 6.
+- Cleanup: whatever is up is taken down, every step attempted even when an earlier one failed -- the session
+  (or a session whose start failed half way: pymcuprog's own `session_active` / device model is what is
+  believed), then the tool connection, then the USB handle if pyedbglib still holds it. A cleanup failure never
+  hides the original error (the message quotes it first); one that may leave the target held (end of session,
+  stop of a partly started session, reset release) makes the exit code 6, also after a successful write.
+- What is in the flash is reported apart from the cleanup: after an error past the erase the message says
+  `flash: ERASED ... the old firmware is gone` even when the reset pulse and the cleanup worked. The tool never
+  checks that the firmware starts; look at the console for that.
 - Without `--reset-after-flash` the target still starts when the session ends, because pymcuprog
   releases MCLR. This was seen on EV08P02A: the boot banner and the audio both came up.
 - Bench check on EV08P02A, 2026-12-07:

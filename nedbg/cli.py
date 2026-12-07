@@ -1,6 +1,7 @@
 """Command-line front ends of the nEDBG tool (same option style and exit codes as flash_pkob4).
 
   flash_nedbg  --serial SN --device D --hex F [--reset-after-flash] [--backup-before OUT] [--dry-run]
+               [--allow-untested-pymcuprog]
   reset_nedbg  --serial SN --device D [--dry-run]
   flash_nedbg / reset_nedbg --list        connected nEDBG serials (no target contact)
 
@@ -13,23 +14,32 @@ options (--fast, --debug, --retry, --probe, ...) are refused by name. --list onl
 no session, no target contact, no reset. Only the nEDBG's HID interface is used, never its CDC (COM)
 port, so a serial-monitor on the board's console keeps running.
 
-Tested with pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 (pinned in requirements-nedbg.txt); another
-version gives a warning. The pymcuprog / pyedbglib versions, the DFP and the source of the device info
-are printed at the start of every operation.
+Tested with pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 (pinned in requirements-nedbg.txt). flash
+refuses another version (exit 1) unless --allow-untested-pymcuprog is given; reset only warns. The
+pymcuprog / pyedbglib versions, the DFP and the source of the device info are printed at the start
+of every operation.
 
 flash: Device ID check -> (backup) -> bulk erase -> write -> verify -> FSIGN read-back
-(-> reset). The FSIGN factory value is added to the image when the HEX does not carry it
-(see parts.py / hexprep.py).
+(-> reset). The FSIGN factory value is added to a temporary copy of the image when the HEX does not
+carry it (the given HEX is never changed; --backup-before may not name it). See parts.py / hexprep.py.
+
+Session lifecycle: connect -> start session -> work -> (reset pulse on error) -> end session ->
+disconnect. Every cleanup step is attempted even when an earlier one failed, a cleanup failure never
+hides the original error, and a session that started only partly is stopped too. Whether the cleanup
+worked and what is in the flash are reported separately: after an error past the erase the old
+firmware is GONE, whatever the cleanup did. The tool never checks that the firmware starts: look at
+the console for that.
 
 exit codes (as flash_pkob4)
   0 ok
-  1 invalid arguments, or a part that is not supported
+  1 invalid arguments, a part that is not supported, an untested pymcuprog (flash)
   2 not found: nEDBG serial, HEX file, DFP (.PIC / scripts), pymcuprog (pip install -r requirements-nedbg.txt)
-  3 operation failed: Device ID mismatch, HEX refused (range / FSIGN), erase / write / verify failure,
-    FSIGN read-back not factory, pymcuprog error
-  5 unexpected exception
-  6 the target may have been left held in reset: the release failed, either after the operation
-    succeeded or while an error was being handled (the message then quotes that error). Replug the
+  3 operation failed: Device ID mismatch, HEX refused (range / FSIGN), DFP / device info not as
+    verified, erase / write / verify failure, FSIGN read-back not factory, pymcuprog error
+  5 unexpected exception (or interrupted)
+  6 the target may have been left held in reset / in programming mode: the reset release, the end of
+    the session or the stop of a partly started session failed, either after the operation succeeded
+    or while an error was being handled (the message then quotes that error first). Replug the
     Curiosity Nano USB.
 """
 import argparse
@@ -47,6 +57,19 @@ TESTED = {"pymcuprog": "3.19.4.61", "pyedbglib": "2.24.2.18"}
 # flash_pkob4 / reset_pkob4 options this tool does not have: refused by name (exit 1), not ignored.
 PKOB4_ONLY = ("--fast", "--debug", "--retry", "--probe", "--probe-all",
               "--timeout", "--warm-timeout", "--cold-timeout", "--reset-device")
+HELD = "the target may be held in reset / in programming mode; replug the Curiosity Nano USB"
+
+# What is in the flash, by how far flash got (Session.state). Reported apart from the cleanup.
+FLASH_STATE = {
+    "untouched": "flash: not changed (nothing was erased)",
+    "erasing": "flash: ERASED -- the old firmware is gone and the image is incomplete; the chip will not "
+               "start. Flash again",
+    "written": "flash: ERASED and rewritten but NOT verified -- the old firmware is gone; do not trust the "
+               "image. Flash again",
+    "verified": "flash: new image written and verified, but FSIGN is not the factory value -- the chip "
+                "will not start. Flash again",
+    "good": "flash: new image written, verified, FSIGN factory",
+}
 
 
 class Fail(Exception):
@@ -66,6 +89,9 @@ def _parser(prog, flash):
         ap.add_argument("--hex", help="HEX to program")
         ap.add_argument("--reset-after-flash", action="store_true", help="reset the target after a verified write")
         ap.add_argument("--backup-before", metavar="OUT_HEX", help="read the whole flash into OUT_HEX first")
+        ap.add_argument("--allow-untested-pymcuprog", action="store_true",
+                        help=f"write with a pymcuprog / pyedbglib other than the tested "
+                             f"{' / '.join(TESTED.values())}")
     return ap
 
 
@@ -119,8 +145,37 @@ def _versions():
         try:
             got[pkg] = metadata.version(pkg)
         except metadata.PackageNotFoundError:
-            got[pkg] = "unknown"
+            got[pkg] = None
     return got
+
+
+def _check_versions(prog, refuse, dry_run):
+    """{pkg: version}. Not installed: exit 2 (a dry run only notes it). Untested: exit 1 when `refuse`
+    (flash without --allow-untested-pymcuprog), else a warning."""
+    vers = _versions()
+    missing = [k for k, v in vers.items() if v is None]
+    if missing and not dry_run:
+        raise Fail(NOT_FOUND, f"{prog}: {', '.join(missing)} not installed: "
+                              f"python -m pip install -r requirements-nedbg.txt")
+    off = [f"{k} {v} (tested {TESTED[k]})" for k, v in vers.items() if v is not None and v != TESTED[k]]
+    if off and refuse:
+        raise Fail(USAGE_ERR, f"{prog}: untested {', '.join(off)}: refused before USB. Install the pinned "
+                              f"versions (python -m pip install -r requirements-nedbg.txt) or pass "
+                              f"--allow-untested-pymcuprog")
+    if off:
+        print(f"warning: untested {', '.join(off)}", file=sys.stderr)
+    return vers
+
+
+def _same_file(a, b):
+    """True when paths a and b name the same file (relative / absolute, case on Windows, links)."""
+    norm = lambda p: os.path.normcase(os.path.realpath(os.path.abspath(p)))
+    if norm(a) == norm(b):
+        return True
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
 
 
 def _tools(Backend):
@@ -137,11 +192,17 @@ def _list(Backend):
 
 
 class Session:
-    """One pymcuprog session on one nEDBG. close() always ends the session and disconnects; release()
-    is the reset pulse (hold, 0.1 s, release) that also ends the session."""
+    """One pymcuprog session on one nEDBG.
 
-    def __init__(self, mods, serial, part, log):
-        Backend, SessionConfig, ToolUsbHidConnection, self.write_hex_file = mods
+    __init__ only checks (serial, device info) and opens nothing. open() connects and starts the
+    session. release() is the reset pulse (hold, 0.1 s, release; pymcuprog ends the session after a
+    release). cleanup() takes down whatever is up -- a whole session, a partly started one, the tool
+    connection -- attempting every step, and returns the failures instead of raising. Where pymcuprog
+    keeps its own state (Backend.session_active / connected_to_tool) that is what is believed.
+    `state` is how far a flash got (see FLASH_STATE)."""
+
+    def __init__(self, mods, serial, part, log, vers):
+        Backend, self.SessionConfig, self.Conn, self.write_hex_file = mods
         found = [sn for sn, _ in _tools(Backend)]
         if serial.upper() not in (s.upper() for s in found):
             raise Fail(NOT_FOUND, f"nEDBG {serial} not connected (connected: {', '.join(found) or 'none'})")
@@ -154,24 +215,39 @@ class Session:
             source = parts.install_device_info(part)
         except LookupError as e:
             raise Fail(FAILED, str(e))
-        vers = _versions()
-        log(", ".join(f"{k} {v}" for k, v in vers.items()) + f"; DFP {part.dfp}; "
-            f"device info: {source}")
-        off = [f"{k} {vers[k]} (tested {v})" for k, v in TESTED.items() if vers[k] != v]
-        if off:
-            print(f"warning: untested {', '.join(off)}: python -m pip install -r requirements-nedbg.txt",
-                  file=sys.stderr)
+        log(", ".join(f"{k} {v}" for k, v in vers.items()) + f"; DFP {part.dfp}; device info: {source}")
+        self.serial, self.part, self.log = serial, part, log
         self.b = Backend()
-        self.log = log
-        self.in_session = False
+        self._connected = self._active = self._started = self._opened = False
+        self.state = None
+
+    def _flag(self, name, own):
+        v = getattr(self.b, name, None)
+        return v if isinstance(v, bool) else own
+
+    @property
+    def connected(self):
+        return self._flag("connected_to_tool", self._connected)
+
+    @property
+    def active(self):
+        return self._flag("session_active", self._active)
+
+    def open(self):
+        self._opened = True
         try:
-            self.b.connect_to_tool(ToolUsbHidConnection(serialnumber=serial, tool_name=TOOL_NAME))
+            self.b.connect_to_tool(self.Conn(serialnumber=self.serial, tool_name=TOOL_NAME))
+        except Exception as e:  # the HID handle may be open all the same: cleanup() closes it
+            raise Fail(NOT_FOUND, f"could not open nEDBG {self.serial}: {type(e).__name__}: {e}")
+        self._connected = True
+        cfg = self.SessionConfig(self.part.name)
+        cfg.packpath = self.part.scripts
+        self._started = True
+        try:
+            self.b.start_session(cfg)
         except Exception as e:
-            raise Fail(NOT_FOUND, f"could not open nEDBG {serial}: {e}")
-        cfg = SessionConfig(part.name)
-        cfg.packpath = part.scripts
-        self.b.start_session(cfg)
-        self.in_session = True
+            raise Fail(FAILED, f"start session failed: {type(e).__name__}: {e}")
+        self._active = True
 
     def device_id(self):
         return int.from_bytes(bytes(self.b.read_device_id())[:2], "little")
@@ -179,44 +255,92 @@ class Session:
     def release(self):
         self.b.hold_in_reset()
         time.sleep(0.1)
-        self.b.release_from_reset()  # ends the session
-        self.in_session = False
+        self.b.release_from_reset()  # pymcuprog ends the session after this
+        self._active = False
 
-    def close(self):
-        try:
-            if self.in_session:
+    def cleanup(self):
+        """[(step, severe, error)] of the cleanup steps that failed. severe = the target may be held."""
+        failed = []
+        if self.active:
+            try:
                 self.b.end_session()
-        finally:
-            self.in_session = False
-            self.b.disconnect_from_tool()
+            except Exception as e:
+                failed.append(("end session", True, e))
+        elif self._started and getattr(self.b, "session_active", None) is False \
+                and getattr(getattr(self.b, "programmer", None), "device_model", None) is not None:
+            # start_session raised once the device model existed: it may have entered programming mode
+            try:
+                self.b.programmer.stop()
+            except Exception as e:
+                failed.append(("stop the partly started session", True, e))
+        self._active = False
+        if self.connected:
+            try:
+                self.b.disconnect_from_tool()
+            except Exception as e:
+                failed.append(("disconnect", False, e))
+        self._connected = False
+        tr = getattr(self.b, "transport", None)
+        if self._opened and getattr(tr, "connected", None) is True:
+            # connect_to_tool failed after the HID device was opened, or disconnect stopped half way:
+            # pymcuprog then no longer counts it as connected, but pyedbglib still holds the handle
+            try:
+                tr.disconnect()
+            except Exception as e:
+                failed.append(("close the USB handle", False, e))
+        return failed
 
 
-def _run(prog, a, part, body):
-    """Open a session, run body(session), close. An error after the session started gets a reset pulse
-    so the old image runs again (when it is still there); if that pulse fails too, exit 6."""
+def _run(prog, a, part, body, vers, state=None):
+    """Check, open, run body(session, log), clean up; see the module docstring for what is reported."""
     log = lambda m: print(f"[{prog}] {m}", flush=True)
     mods = _load()
     t0 = time.monotonic()
-    s = Session(mods, a.serial, part, log)
+    s = Session(mods, a.serial, part, log, vers)  # checks only: nothing is open if this raises
+    s.state = state
+    err, rc, pulse = None, None, None
     try:
+        s.open()
         dev = s.device_id()
         if dev != part.device_id:
             raise Fail(FAILED, f"Device ID 0x{dev:04X} is not {part.name} (0x{part.device_id:04X}): nothing was written")
         log(f"target {part.name} (Device Id 0x{dev:04X}) on nEDBG {a.serial}")
         rc = body(s, log)
-    except Exception as e:
-        err = e if isinstance(e, Fail) else Fail(FAILED, f"{type(e).__name__}: {e}")
-        if s.in_session:
+    except BaseException as e:  # noqa: B902 -- KeyboardInterrupt too: the cleanup must still run
+        err = e if isinstance(e, Fail) else Fail(UNEXPECTED, "interrupted") if isinstance(e, KeyboardInterrupt) \
+            else Fail(FAILED, f"{type(e).__name__}: {e}")
+        if err.code != LEAVE_FAILED and s.active:  # let the target run again (the old image, if still there)
             try:
                 s.release()
+                pulse = "reset pulse sent after the error"
             except Exception as e2:
-                raise Fail(LEAVE_FAILED, f"{err} -- and the release afterwards failed too ({e2}): "
-                                         f"the target may be held in reset; replug the Curiosity Nano USB")
-        raise err
-    finally:
-        s.close()
-    log(f"done in {time.monotonic() - t0:.1f} s")
-    return rc
+                pulse = e2
+    cleanup = s.cleanup()
+    severe = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if sev]
+    minor = [f"{step} failed ({type(e).__name__}: {e})" for step, sev, e in cleanup if not sev]
+    flash_note = FLASH_STATE.get(s.state)
+    if err is None:
+        if severe:
+            done = "the operation succeeded" + (f" ({flash_note})" if flash_note else "")
+            raise Fail(LEAVE_FAILED, "; ".join([done] + [f"cleanup: {x}" for x in severe + minor] + [HELD]))
+        for x in minor:
+            print(f"warning: cleanup: {x} (the process exit closes the USB handle)", file=sys.stderr)
+        log(f"done in {time.monotonic() - t0:.1f} s")
+        return rc
+    code, parts_ = err.code, [str(err)]
+    if isinstance(pulse, Exception):
+        code = LEAVE_FAILED
+        parts_.append(f"cleanup: the reset pulse after the error failed too ({type(pulse).__name__}: {pulse})")
+    elif pulse:
+        parts_.append(f"cleanup: {pulse} (this does not mean the firmware starts)")
+    if severe:
+        code = LEAVE_FAILED
+    parts_ += [f"cleanup: {x}" for x in severe + minor]
+    if code == LEAVE_FAILED and HELD not in str(err):
+        parts_.append(HELD)
+    if flash_note:
+        parts_.append(flash_note)
+    raise Fail(code, "; ".join(parts_))
 
 
 def flash_main(argv):
@@ -224,18 +348,23 @@ def flash_main(argv):
     a, part = _parse(ap, argv, True)
     if a.list:
         return _list(_load()[0])
+    if a.backup_before and _same_file(a.hex, a.backup_before):
+        raise Fail(USAGE_ERR, f"flash_nedbg: --backup-before {a.backup_before} is the --hex file itself: it would be "
+                              f"overwritten by the read-back; refused, nothing was done")
     if not os.path.isfile(a.hex):
         raise Fail(NOT_FOUND, f"HEX not found: {a.hex}")
     try:
         ih, fsign = hexprep.prepare(a.hex, part)
     except ValueError as e:
         raise Fail(FAILED, str(e))
+    vers = _check_versions("flash_nedbg", not a.allow_untested_pymcuprog, a.dry_run)
     how = {"added": "not in the HEX: factory value added", "kept": "factory value in the HEX"}[fsign]
     if a.dry_run:
         print(f"[flash_nedbg] dry run: {part.name} (Device Id 0x{part.device_id:04X}) on nEDBG {a.serial}, "
               f"HEX {a.hex}, FSIGN PC 0x{part.fsign_pc:06X} = {part.fsign_factory:06X} ({how}), "
-              f"DFP scripts {part.scripts}; erase + write + verify"
-              f"{' + reset' if a.reset_after_flash else ''}. Nothing sent.")
+              f"DFP {part.dfp} scripts {part.scripts}; "
+              + ", ".join(f"{k} {v or 'NOT INSTALLED'}" for k, v in vers.items())
+              + f"; erase + write + verify{' + reset' if a.reset_after_flash else ''}. Nothing sent.")
         return OK
     fd, tmp = tempfile.mkstemp(suffix=".hex", prefix="nedbg_")
     os.close(fd)
@@ -248,27 +377,30 @@ def flash_main(argv):
                 s.write_hex_file(a.backup_before, s.b.read_memory("flash"))
                 log(f"backup -> {a.backup_before} ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
+            s.state = "erasing"
             s.b.erase()
             log(f"bulk erase ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
             s.b.write_hex_to_target(tmp)
+            s.state = "written"
             log(f"write ({time.monotonic() - t:.1f} s); FSIGN {how}")
             t = time.monotonic()
             if not s.b.verify_hex(tmp):
                 raise Fail(FAILED, "verify FAILED")
+            s.state = "verified"
             log(f"verify PASS ({time.monotonic() - t:.1f} s)")
             base = part.fsign_hex & ~0xF  # one aligned 16-byte read (4 words)
             data = s.b.read_memory("flash", base, 16)[0].data
             got = hexprep.word_at(data, part.fsign_hex - base)
             if got != part.fsign_factory:
-                raise Fail(FAILED, f"FSIGN read back {got:06X}, not the factory {part.fsign_factory:06X}: "
-                                   f"the chip will not boot; flash again")
+                raise Fail(FAILED, f"FSIGN read back {got:06X}, not the factory {part.fsign_factory:06X}")
+            s.state = "good"
             log(f"FSIGN {got:06X} (factory)")
             if a.reset_after_flash:
                 _release(s, log)
             return OK
 
-        return _run("flash_nedbg", a, part, body)
+        return _run("flash_nedbg", a, part, body, vers, state="untouched")
     finally:
         os.remove(tmp)
 
@@ -277,9 +409,8 @@ def _release(s, log):
     try:
         s.release()
     except Exception as e:
-        raise Fail(LEAVE_FAILED, f"reset / release failed ({e}): the target may be held in reset; "
-                                 f"replug the Curiosity Nano USB")
-    log("reset released")
+        raise Fail(LEAVE_FAILED, f"reset / release failed ({type(e).__name__}: {e}): {HELD}")
+    log("reset released (the tool does not check that the firmware starts: see the console)")
 
 
 def reset_main(argv):
@@ -287,6 +418,7 @@ def reset_main(argv):
     a, part = _parse(ap, argv, False)
     if a.list:
         return _list(_load()[0])
+    vers = _check_versions("reset_nedbg", False, a.dry_run)
     if a.dry_run:
         print(f"[reset_nedbg] dry run: would reset {part.name} on nEDBG {a.serial} (Device ID checked first). "
               f"Nothing sent.")
@@ -296,7 +428,7 @@ def reset_main(argv):
         _release(s, log)
         return OK
 
-    return _run("reset_nedbg", a, part, body)
+    return _run("reset_nedbg", a, part, body, vers)
 
 
 def main(argv=None):

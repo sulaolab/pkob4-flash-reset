@@ -23,6 +23,13 @@ MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 # check (flash of a build HEX, verify, FSIGN read-back, reset, boot banner).
 SUPPORTED = {"dspic33ck256mc005": "dsPIC33CK-MC_DFP"}  # EV08P02A, 2026-12-07
 
+# What the bench check was done with (dsPIC33CK-MC_DFP 1.11.412): the DFP a later run reads must
+# still give exactly these values, or the part is refused (exit 3) until it is checked again.
+VERIFIED = {
+    "dspic33ck256mc005": dict(device_id=0xA272, flash_words=0x2C000, cfg_begin=0x2BF00,
+                              erase_page_words=1024, row_words=128, fsign_pc=0x2BF14, fsign_factory=0xFF7FFF),
+}
+
 # dsPIC33CK flash is programmed in double-words (2 instruction words, one ECC code): a double-word
 # can be written once after an erase, never patched. pymcuprog's flash_write_size_bytes (8 = 2 words
 # x 4 HEX bytes) is that double-word; validate() checks the DFP agrees and FSIGN is aligned to one.
@@ -124,6 +131,11 @@ def validate(part):
         (0 <= part.fsign_factory <= 0xFFFFFF, f"FSIGN factory value 0x{part.fsign_factory:X}"),
     ]
     bad = [why for ok, why in checks if not ok]
+    want = VERIFIED.get(part.name)
+    if want is None:
+        bad.append("no bench-verified values (parts.VERIFIED)")
+    else:
+        bad += [f"{k} 0x{getattr(part, k):X}, bench-verified 0x{v:X}" for k, v in want.items() if getattr(part, k) != v]
     if bad:
         raise LookupError(f"{part.name} ({part.pic}): " + "; ".join(bad))
     return part
@@ -162,13 +174,20 @@ def device_info(part, chiperase_effect):
     return info
 
 
+# The device-info fields the flash flow depends on (erase / write / verify / FSIGN read of program memory).
+DEPENDS = ("device_id", "flash_size_words", "flash_address_byte", "flash_page_size_bytes",
+           "flash_write_size_bytes", "flash_read_size_bytes", "flash_isolated_erase", "flash_chiperase_effect",
+           "architecture", "interface")
+
+
 def install_device_info(part):
     """Make `import pymcuprog.deviceinfo.devices.<part>` work and say where its device info came from.
 
     A device module pymcuprog itself has (a future pymcuprog that supports the part) is used as it is,
-    never replaced -- but only after its Device ID and program memory size are checked against the
-    DFP (LookupError if they differ). Otherwise one is built from the DFP values. site-packages is not
-    written to: a built module only lives in sys.modules of this process."""
+    never replaced -- but only after every field this tool depends on (DEPENDS: Device ID, size,
+    address, page / write / read size, erase behaviour, architecture, interface) is checked against
+    the values built from the DFP (LookupError if any differs). Otherwise one is built from the DFP
+    values. site-packages is not written to: a built module only lives in sys.modules."""
     import importlib
     import importlib.util
     import sys
@@ -180,11 +199,11 @@ def install_device_info(part):
         return f"built from {part.pic} ({part.dfp})"
     if mod is not None or importlib.util.find_spec(modname) is not None:
         info = (mod or importlib.import_module(modname)).DEVICE_INFO
-        got = (info.get("device_id"), info.get("flash_size_words"))
-        if got != (part.device_id, part.flash_words):
-            raise LookupError(f"pymcuprog's own device info for {part.name} (Device ID {got[0]!r}, flash "
-                              f"{got[1]!r} words) differs from {part.dfp} (0x{part.device_id:04X}, "
-                              f"0x{part.flash_words:X}): refused")
+        mine = device_info(part, ChiperaseEffect)
+        diff = [f"{k}={info.get(k)!r} (DFP: {mine[k]!r})" for k in DEPENDS if info.get(k) != mine[k]]
+        if diff:
+            raise LookupError(f"pymcuprog's own device info for {part.name} differs from {part.dfp}: "
+                              f"{', '.join(diff)}: refused")
         return f"pymcuprog's own {modname} (checked against {part.dfp})"
     mod = types.ModuleType(modname, f"pymcuprog device info for {part.name}, built by nedbg from {part.pic}")
     mod.DEVICE_INFO = device_info(part, ChiperaseEffect)

@@ -45,7 +45,11 @@ def write_hex(path, words):
 
 
 class Rec:
-    """A fake pymcuprog: the Backend records every call in `ops`; knobs say what goes wrong."""
+    """A fake pymcuprog: the Backend records every call in `ops`; knobs say what goes wrong.
+
+    real_flags=True makes the Backend keep connected_to_tool / session_active / programmer the way
+    pymcuprog's does (and a pyedbglib-like transport whose handle can stay open); without it the
+    Backend has no such attributes and the tool's own bookkeeping is used."""
 
     def __init__(self):
         self.ops = []
@@ -55,6 +59,13 @@ class Rec:
         self.fsign_back = 0xFF7FFF
         self.release_fails = False
         self.erase_fails = False
+        self.erase_raises = None        # an exception instance raised by erase (e.g. KeyboardInterrupt())
+        self.real_flags = False
+        self.connect_fails = False      # True: fails after the HID handle was opened (real_flags)
+        self.start_fails = None         # "early" (no device model yet) / "late" (device model built)
+        self.stop_fails = False         # programmer.stop() of a partly started session
+        self.end_fails = False
+        self.disconnect_fails = False
         self.written = None
         self.backup = None
         rec = self
@@ -63,16 +74,52 @@ class Rec:
             def __init__(self, sn):
                 self.serial_number, self.product_string = sn, "nEDBG CMSIS-DAP"
 
+        class Transport:  # pyedbglib's hid transport: disconnect() is a no-op unless connected
+            connected = False
+
+            def disconnect(self):
+                if self.connected:
+                    rec.ops.append(("close usb",))
+                self.connected = False
+
+        class Programmer:
+            device_model = None
+
+            def stop(self):
+                rec.ops.append(("programmer stop",))
+                if rec.stop_fails:
+                    raise RuntimeError("stop: no response")
+
         class Backend:
+            def __init__(self):
+                if rec.real_flags:
+                    self.connected_to_tool = self.session_active = False
+                    self.programmer = None
+                    self.transport = Transport()
+
             @staticmethod
             def get_available_hid_tools(serial_substr, tool_name):
                 return [Tool(s) for s in rec.tools]
 
             def connect_to_tool(self, conn):
                 rec.ops.append(("connect", conn.serialnumber))
+                if rec.real_flags:
+                    self.transport.connected = True
+                if rec.connect_fails:
+                    raise RuntimeError("housekeeping start failed")
+                if rec.real_flags:
+                    self.connected_to_tool = True
 
             def start_session(self, cfg):
                 rec.ops.append(("start", cfg.device, cfg.packpath))
+                if rec.real_flags:
+                    self.programmer = Programmer()
+                    if rec.start_fails == "late":
+                        self.programmer.device_model = object()
+                if rec.start_fails:
+                    raise RuntimeError("start: target does not answer")
+                if rec.real_flags:
+                    self.session_active = True
 
             def read_device_id(self):
                 rec.ops.append(("devid",))
@@ -80,6 +127,8 @@ class Rec:
 
             def erase(self):
                 rec.ops.append(("erase",))
+                if rec.erase_raises is not None:
+                    raise rec.erase_raises
                 if rec.erase_fails:
                     raise RuntimeError("erase timeout")
 
@@ -108,12 +157,27 @@ class Rec:
                 rec.ops.append(("release",))
                 if rec.release_fails:
                     raise RuntimeError("release: tool gone")
+                if rec.real_flags:  # pymcuprog ends the session after a release
+                    self.session_active = False
 
             def end_session(self):
+                if rec.real_flags and not self.session_active:
+                    return  # pymcuprog: a no-op without a session
                 rec.ops.append(("end",))
+                if rec.real_flags:
+                    self.session_active = False  # lowered first, as pymcuprog does
+                if rec.end_fails:
+                    raise RuntimeError("end session: no response")
 
             def disconnect_from_tool(self):
+                if rec.real_flags and not self.connected_to_tool:
+                    return
                 rec.ops.append(("disconnect",))
+                if rec.disconnect_fails:  # pymcuprog: the housekeeping end fails, the handle stays open
+                    raise RuntimeError("housekeeping end failed")
+                if rec.real_flags:
+                    self.connected_to_tool = False
+                    self.transport.connected = False  # pymcuprog closes the handle itself here
 
         class SessionConfig:
             def __init__(self, device):
@@ -185,11 +249,15 @@ class Flash(CliCase):
             self.assertEqual(fh.read(), before)
         self.assertEqual(hexprep._word(self.rec.written, FSIGN_HEX), (True, 0xFF7FFF))  # only the copy has it
 
-    def test_an_untested_pymcuprog_warns_but_runs(self):
-        with mock.patch.object(cli, "_versions", return_value={"pymcuprog": "3.20.0", "pyedbglib": "2.24.2.18"}):
-            rc, _, err = self.flash()
-        self.assertEqual(rc, 0)
-        self.assertIn("warning: untested pymcuprog 3.20.0 (tested 3.19.4.61)", err)
+    def test_the_same_flow_with_pymcuprogs_own_session_flags(self):
+        self.rec.real_flags = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.rec.names(), ["connect", "start", "devid", "erase", "write", "verify", "read",
+                                            "end", "disconnect"])
+        self.rec.ops.clear()
+        self.assertEqual(self.flash("--reset-after-flash")[0], 0)
+        self.assertEqual(self.rec.names()[7:], ["hold", "release", "disconnect"])
 
     def test_device_info_that_disagrees_with_the_dfp_is_3_before_any_session(self):
         with mock.patch.object(parts, "install_device_info", side_effect=LookupError("differs from the DFP")):
@@ -220,6 +288,8 @@ class Flash(CliCase):
         self.assertNotIn("erase", self.rec.names())
         self.assertNotIn("write", self.rec.names())
         self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])  # the old image runs on
+        self.assertIn(cli.FLASH_STATE["untouched"], err)
+        self.assertIn("reset pulse sent after the error (this does not mean the firmware starts)", err)
 
     def test_verify_failure_is_3(self):
         self.rec.verify = False
@@ -227,33 +297,187 @@ class Flash(CliCase):
         self.assertEqual(rc, 3)
         self.assertIn("verify FAILED", err)
         self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])
+        self.assertIn("NOT verified -- the old firmware is gone", err)
 
     def test_fsign_read_back_not_factory_is_3(self):
         self.rec.fsign_back = 0xFFFFFF
         rc, _, err = self.flash()
         self.assertEqual(rc, 3)
         self.assertIn("FSIGN read back FFFFFF", err)
+        self.assertIn(cli.FLASH_STATE["verified"], err)
 
     def test_a_pymcuprog_error_is_3(self):
         self.rec.erase_fails = True
         rc, _, err = self.flash()
         self.assertEqual(rc, 3)
         self.assertIn("RuntimeError: erase timeout", err)
+        # the cleanup worked, but that does not bring the old firmware back: both are said, apart
+        self.assertIn("reset pulse sent after the error", err)
+        self.assertIn("flash: ERASED -- the old firmware is gone", err)
+        self.assertTrue(err.index("erase timeout") < err.index("cleanup:") < err.index("flash: ERASED"))
+
+    def test_an_interrupt_still_cleans_up_and_is_5(self):
+        self.rec.erase_raises = KeyboardInterrupt()
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 5)
+        self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])
+        self.assertIn("flash: ERASED", err)
 
     def test_release_failure_after_a_good_write_is_6(self):
         self.rec.release_fails = True
         rc, _, err = self.flash("--reset-after-flash")
         self.assertEqual(rc, 6)
         self.assertIn("held in reset", err)
-        self.assertEqual(self.rec.names()[-1], "disconnect")
+        self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])  # still taken down
+        self.assertIn(cli.FLASH_STATE["good"], err)
+        self.assertEqual(err.count(cli.HELD), 1)
 
     def test_release_failure_while_handling_an_error_is_6_and_quotes_the_error(self):
         self.rec.verify = False
         self.rec.release_fails = True
         rc, _, err = self.flash()
         self.assertEqual(rc, 6)
-        self.assertIn("verify FAILED", err)
-        self.assertIn("release afterwards failed", err)
+        self.assertTrue(err.startswith("verify FAILED"), err)
+        self.assertIn("the reset pulse after the error failed too (RuntimeError: release: tool gone)", err)
+        self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])
+
+
+class Cleanup(CliCase):
+    """P1-1 (review of 3c97890): every cleanup step runs, a cleanup failure never hides the error."""
+
+    def setUp(self):
+        super().setUp()
+        self.rec.real_flags = True
+
+    def test_start_session_failure_still_disconnects(self):
+        self.rec.start_fails = "early"
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("start session failed: RuntimeError: start: target does not answer", err)
+        self.assertEqual(self.rec.names(), ["connect", "start", "disconnect"])  # no pulse: no session
+        self.assertIn(cli.FLASH_STATE["untouched"], err)
+
+    def test_a_partly_started_session_is_stopped(self):
+        self.rec.start_fails = "late"
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.rec.names(), ["connect", "start", "programmer stop", "disconnect"])
+
+    def test_a_failed_stop_of_a_partly_started_session_is_6_and_quotes_the_error(self):
+        self.rec.start_fails, self.rec.stop_fails = "late", True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 6)
+        self.assertTrue(err.startswith("start session failed"), err)
+        self.assertIn("cleanup: stop the partly started session failed (RuntimeError: stop: no response)", err)
+        self.assertIn(cli.HELD, err)
+        self.assertEqual(self.rec.names()[-1], "disconnect")
+
+    def test_end_session_failure_after_a_good_flash_is_6(self):
+        self.rec.end_fails = True
+        rc, out, err = self.flash()
+        self.assertEqual(rc, 6)
+        self.assertIn("verify PASS", out)
+        self.assertTrue(err.startswith(f"the operation succeeded ({cli.FLASH_STATE['good']})"), err)
+        self.assertIn("cleanup: end session failed (RuntimeError: end session: no response)", err)
+        self.assertIn(cli.HELD, err)
+        self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])  # disconnect still tried
+
+    def test_disconnect_failure_after_a_good_flash_warns_and_closes_the_handle(self):
+        self.rec.disconnect_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 0)
+        self.assertIn("warning: cleanup: disconnect failed (RuntimeError: housekeeping end failed)", err)
+        self.assertEqual(self.rec.names()[-2:], ["disconnect", "close usb"])
+
+    def test_disconnect_failure_after_an_error_keeps_the_error(self):
+        self.rec.verify, self.rec.disconnect_fails = False, True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertTrue(err.startswith("verify FAILED"), err)
+        self.assertIn("cleanup: disconnect failed", err)
+
+    def test_an_error_and_a_failed_pulse_and_a_failed_end(self):
+        self.rec.verify = False
+        self.rec.release_fails, self.rec.end_fails = True, True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 6)
+        self.assertTrue(err.startswith("verify FAILED"), err)
+        self.assertIn("the reset pulse after the error failed too", err)
+        self.assertIn("cleanup: end session failed", err)
+        self.assertEqual(err.count(cli.HELD), 1)
+        self.assertIn("NOT verified", err)
+        self.assertEqual(self.rec.names()[-3:], ["release", "end", "disconnect"])
+
+    def test_a_connect_failure_with_the_handle_open_closes_it(self):
+        self.rec.connect_fails = True
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 2)
+        self.assertIn("could not open nEDBG", err)
+        self.assertEqual(self.rec.names(), ["connect", "close usb"])
+
+    def test_reset_end_session_failure_after_a_failed_release(self):
+        self.rec.release_fails, self.rec.end_fails = True, True
+        rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        self.assertEqual(rc, 6)
+        self.assertTrue(err.startswith("reset / release failed"), err)
+        self.assertIn("cleanup: end session failed", err)
+        self.assertEqual(self.rec.names()[-2:], ["end", "disconnect"])
+
+
+class Protect(CliCase):
+    """P1-2: --backup-before may not name the --hex file; P2-2: untested pymcuprog refused for flash."""
+
+    def assert_refused_untouched(self, rc, err):
+        self.assertEqual(rc, 1, err)
+        self.assertIn("is the --hex file itself", err)
+        self.assertEqual(self.rec.ops, [])
+
+    def test_backup_onto_the_hex_is_refused(self):
+        with open(self.hex, "rb") as fh:
+            before = fh.read()
+        self.assert_refused_untouched(*self.flash("--backup-before", self.hex)[::2])
+        cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, cwd)
+        for what, hex_arg, out_arg in (("relative vs absolute", "app.hex", self.hex),
+                                       ("absolute vs relative", self.hex, os.path.join(".", "sub", "..", "app.hex"))):
+            with self.subTest(what):
+                rc, _, err = self.run_cli("flash", "--serial", SERIAL, "--device", "dsPIC33CK256MC005",
+                                          "--hex", hex_arg, "--backup-before", out_arg)
+                self.assert_refused_untouched(rc, err)
+        if os.name == "nt":
+            with self.subTest("case"):
+                self.assert_refused_untouched(*self.flash("--backup-before", self.hex.upper())[::2])
+        with self.subTest("dry run too"):
+            self.assert_refused_untouched(*self.flash("--dry-run", "--backup-before", self.hex)[::2])
+        with open(self.hex, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+
+    def test_untested_versions_are_refused_for_flash_unless_allowed(self):
+        off = {"pymcuprog": "3.20.0", "pyedbglib": "2.24.2.18"}
+        with mock.patch.object(cli, "_versions", return_value=off):
+            rc, _, err = self.flash()
+            self.assertEqual(rc, 1)
+            self.assertIn("untested pymcuprog 3.20.0 (tested 3.19.4.61): refused before USB", err)
+            self.assertEqual(self.rec.ops, [])
+            rc, out, err = self.flash("--allow-untested-pymcuprog")
+            self.assertEqual(rc, 0, err)
+            self.assertIn("warning: untested pymcuprog 3.20.0", err)
+            self.assertIn("pymcuprog 3.20.0, pyedbglib 2.24.2.18", out)
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+            self.assertEqual(rc, 0)  # a reset only warns
+            self.assertIn("warning: untested", err)
+
+    def test_a_missing_package_is_2_but_a_dry_run_notes_it(self):
+        with mock.patch.object(cli, "_versions", return_value={"pymcuprog": "3.19.4.61", "pyedbglib": None}):
+            rc, _, err = self.flash()
+            self.assertEqual(rc, 2)
+            self.assertIn("pyedbglib not installed", err)
+            with mock.patch.object(cli, "_load", side_effect=AssertionError("USB touched")):
+                rc, out, _ = self.flash("--dry-run")
+            self.assertEqual(rc, 0)
+            self.assertIn("pyedbglib NOT INSTALLED", out)
+        self.assertEqual(self.rec.ops, [])
 
     def test_unknown_serial_is_2_and_nothing_is_opened(self):
         self.rec.tools = ["MC0000000000000000OTHER"]
@@ -512,16 +736,41 @@ class Parts(unittest.TestCase):
         except ImportError:
             self.skipTest("pymcuprog not installed")
         import types
+        from pymcuprog.deviceinfo.eraseflags import ChiperaseEffect
         name = "pymcuprog.deviceinfo.devices.dspic33ck256mc005"
+        good = dict(parts.device_info(PART, ChiperaseEffect), marker="pymcuprog")
         own = types.ModuleType(name)
-        own.DEVICE_INFO = {"device_id": 0xA272, "flash_size_words": 0x2C000, "marker": "pymcuprog"}
+        own.DEVICE_INFO = dict(good)
         with mock.patch.dict(sys.modules, {name: own}):
             self.assertIn("pymcuprog's own", parts.install_device_info(PART))
             self.assertIs(sys.modules[name], own)  # never replaced
-            own.DEVICE_INFO = {"device_id": 0xA273, "flash_size_words": 0x2C000}
-            with self.assertRaisesRegex(LookupError, "differs"):
-                parts.install_device_info(PART)
+            other = {"device_id": 0xA273, "flash_size_words": 0x2B000, "flash_address_byte": 0x800000,
+                     "flash_page_size_bytes": 4, "flash_write_size_bytes": 4, "flash_read_size_bytes": 8,
+                     "flash_isolated_erase": False, "flash_chiperase_effect": ChiperaseEffect.NOT_ERASED,
+                     "architecture": "PIC24", "interface": "jtag"}
+            self.assertEqual(set(other), set(parts.DEPENDS))
+            for key, value in other.items():
+                with self.subTest(key):
+                    own.DEVICE_INFO = dict(good, **{key: value})
+                    with self.assertRaisesRegex(LookupError, f"differs .*{key}="):
+                        parts.install_device_info(PART)
+                    own.DEVICE_INFO = {k: v for k, v in good.items() if k != key}  # missing counts too
+                    with self.assertRaisesRegex(LookupError, key):
+                        parts.install_device_info(PART)
             self.assertIs(sys.modules[name], own)
+
+    def test_validate_wants_the_bench_verified_values(self):
+        import dataclasses
+        self.assertEqual({k: getattr(PART, k) for k in parts.VERIFIED["dspic33ck256mc005"]},
+                         parts.VERIFIED["dspic33ck256mc005"])
+        # each change passes the structural checks, so only the VERIFIED comparison can refuse it
+        for key, value in (("device_id", 0xA273), ("fsign_factory", 0xFF7FFE), ("row_words", 64),
+                           ("fsign_pc", 0x2BF18), ("erase_page_words", 512), ("flash_words", 0x2B800),
+                           ("cfg_begin", 0x2B700)):
+            with self.subTest(key), self.assertRaisesRegex(LookupError, f"{key} .*bench-verified"):
+                parts.validate(dataclasses.replace(PART, **{key: value}))
+        with self.assertRaisesRegex(LookupError, "no bench-verified values"):
+            parts.validate(dataclasses.replace(PART, name="dspic33ck512mp605"))
 
 
 if __name__ == "__main__":
