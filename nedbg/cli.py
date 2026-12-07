@@ -22,10 +22,13 @@ of every operation.
 flash: Device ID check -> (backup) -> bulk erase -> write -> verify -> FSIGN read-back
 (-> reset). The FSIGN factory value is added to a temporary copy of the image when the HEX does not
 carry it (the given HEX is never changed; --backup-before may not name it). See parts.py / hexprep.py.
-dsPIC33AK (no FSIGN): Device ID check -> (backup of the flash and the configuration words) -> bulk
-erase -> write -> verify (the HEX's configuration words included) -> configuration-word read-back
-(-> reset). The configuration words are written from the HEX as they are; the read-back compares each
-one the HEX writes and names any other one that is not blank (named only: nothing is done about it).
+dsPIC33AK (no FSIGN): Device ID check -> configuration-word read (the target must be in Single Boot:
+FBOOT / FBOOTBKUP erased) -> (backup of the flash and the configuration words, read back from the file
+and compared) -> bulk erase -> write -> verify (the HEX's configuration words included) ->
+configuration-word read-back (-> reset). Every read of a whole memory must come back as one segment of
+its full size, or nothing more is done (pymcuprog does not check the length the DFP script returns).
+The configuration words are written from the HEX as they are; the read-back compares each one the HEX
+writes and names any other one that is not blank (named only: nothing is done about it).
 
 Session lifecycle: connect -> start session -> work -> (reset pulse on error) -> end session ->
 disconnect. Every cleanup step is attempted even when an earlier one failed, a cleanup failure never
@@ -565,8 +568,8 @@ def _flash_ak(a, part, ih, cfg, vers):
               f"HEX {a.hex}, configuration words in the HEX (written as they are): {show(cfg)}, "
               f"DFP {part.dfp} scripts {part.scripts}; "
               + ", ".join(f"{k} {v or 'NOT INSTALLED'}" for k, v in vers.items())
-              + f"; erase + write + verify + configuration read-back{' + reset' if a.reset_after_flash else ''}. "
-                f"Nothing sent.")
+              + f"; configuration read (Single Boot check) + {'backup + ' if a.backup_before else ''}erase + write + "
+                f"verify + configuration read-back{' + reset' if a.reset_after_flash else ''}. Nothing sent.")
         return OK
     fd, tmp = tempfile.mkstemp(suffix=".hex", prefix="nedbg_")
     os.close(fd)
@@ -574,11 +577,31 @@ def _flash_ak(a, part, ih, cfg, vers):
         ih.write_hex_file(tmp)
 
         def body(s, log):
+            t = time.monotonic()
+            try:
+                cfg_seg = _ak_read(s, part, "config_words", "configuration read (before the erase)")
+            except Exception as e:
+                raise Fail(FAILED, f"configuration read before the erase FAILED ({type(e).__name__}: {e})")
+            boot = hexprep.ak_boot_problems(hexprep.ak_words(cfg_seg.data, part.cfg_begin_byte), part)
+            if boot:
+                raise Fail(FAILED, f"the target is not in Single Boot mode: {'; '.join(boot)}. In a dual-partition "
+                                   f"mode its second partition (flash 0xC00000, configuration words 0x7FB000 in "
+                                   f"{part.dfp}) lies outside what this tool backs up, writes and checks: not "
+                                   f"supported (use drag-and-drop or MPLAB X); {hexprep.AK_SINGLE_BOOT}")
+            log(f"configuration read ({time.monotonic() - t:.1f} s): FBOOT / FBOOTBKUP erased (Single Boot)")
             if a.backup_before:
                 t = time.monotonic()
-                with s.wd.step("backup read", "long"):
-                    s.write_hex_file(a.backup_before, s.b.read_memory("flash") + s.b.read_memory("config_words"))
-                log(f"backup (flash + configuration words) -> {a.backup_before} ({time.monotonic() - t:.1f} s)")
+                fl_lo, fl_n = hexprep.ak_memory(part, "flash")
+                cfg_lo, cfg_n = hexprep.ak_memory(part, "config_words")
+                try:
+                    fl_seg = _ak_read(s, part, "flash", "backup read", "long")
+                    s.write_hex_file(a.backup_before, [fl_seg, cfg_seg])
+                    n = hexprep.ak_check_backup(a.backup_before, [(fl_lo, fl_seg.data), (cfg_lo, cfg_seg.data)])
+                except Exception as e:
+                    raise Fail(FAILED, f"backup FAILED ({type(e).__name__}: {e}); do not use {a.backup_before}")
+                log(f"backup (flash 0x{fl_lo:X}-0x{fl_lo + fl_n - 1:X} + configuration words 0x{cfg_lo:X}-"
+                    f"0x{cfg_lo + cfg_n - 1:X}, {n} bytes, read back from the file and compared) -> "
+                    f"{a.backup_before} ({time.monotonic() - t:.1f} s)")
             t = time.monotonic()
             s.state = "erasing"
             with s.wd.step("bulk erase"):
@@ -598,10 +621,8 @@ def _flash_ak(a, part, ih, cfg, vers):
             s.state = "ak_verified"
             log(f"verify PASS ({time.monotonic() - t:.1f} s)")
             try:
-                with s.wd.step("configuration read-back"):
-                    data = s.b.read_memory("config_words")[0].data
-                back = {part.cfg_begin_byte + o: hexprep.ak_word(data, o)
-                        for o in range(0, len(data) - len(data) % hexprep.W, hexprep.W)}
+                back = hexprep.ak_words(_ak_read(s, part, "config_words", "configuration read-back").data,
+                                        part.cfg_begin_byte)
             except Exception as e:
                 raise Fail(FAILED, f"configuration read-back FAILED ({type(e).__name__}: {e})")
             bad = {ad: v for ad, v in cfg.items() if back.get(ad) != v}
@@ -624,6 +645,27 @@ def _flash_ak(a, part, ih, cfg, vers):
         return _run("flash_nedbg", a, part, body, vers, state="untouched")
     finally:
         os.remove(tmp)
+
+
+def _ak_read(s, part, name, step, kind="short"):
+    """The whole dsPIC33AK memory `name` (pymcuprog read_memory, watched as `step`), as its one segment.
+    pymcuprog returns what the DFP script read without checking its length, so anything but exactly one
+    segment of this memory (name, address, HEX address and size as in hexprep.ak_memory) holding exactly
+    its size in bytes is refused (ValueError)."""
+    with s.wd.step(step, kind):
+        got = s.b.read_memory(name)
+    lo, size = hexprep.ak_memory(part, name)
+    if len(got) != 1:
+        raise ValueError(f"pymcuprog returned {len(got)} segments of {name}, not 1")
+    seg = got[0]
+    info = seg.memory_info if isinstance(seg.memory_info, dict) else {}
+    where = tuple(info.get(k) for k in ("name", "address", "hexfile_address", "size"))
+    if where != (name, lo, lo, size):
+        raise ValueError(f"the {name} segment is name / address / HEX address / size {where}, not "
+                         f"{(name, lo, lo, size)}")
+    if len(seg.data) != size:
+        raise ValueError(f"{len(seg.data)} bytes of {name} read (0x{len(seg.data):X}), not 0x{size:X} from 0x{lo:X}")
+    return seg
 
 
 def _release(s, log):

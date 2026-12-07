@@ -16,8 +16,9 @@ flash is byte addressed from 0x800000 (4 bytes per instruction word, no phantom 
 configuration words are a memory of their own (pymcuprog "config_words", 0x7F3000), written from the
 HEX as they are -- no word gets a special treatment. pymcuprog ships the device info of this part:
 it is used, never built here, and only after the fields the flow depends on (DEPENDS_AK) agree with
-the DFP values and with what the bench check ran with (AK_CONSTANTS). Only the single-partition
-memory map is handled (a dual-partition HEX falls outside it and is refused).
+the DFP values and with the pymcuprog 3.19.4.61 module the flow was written against (AK_CONSTANTS).
+Only the single-partition memory map and Single Boot mode are handled: a dual-partition HEX falls
+outside that map, and a HEX or a target whose FBOOT / FBOOTBKUP is not erased is refused (AK_BOOT_*).
 """
 import glob
 import os
@@ -30,23 +31,37 @@ MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 # Parts checked on a board, lower case -> DFP family folder. Add a part only after the same bench
 # check (flash of a build HEX, verify, FSIGN read-back, reset, boot banner).
 SUPPORTED = {"dspic33ck256mc005": "dsPIC33CK-MC_DFP",     # EV08P02A, 2026-12-07
-             "dspic33ak512mps506": "dsPIC33AK-MP_DFP"}   # EV17P63A, 2026-12-07
+             "dspic33ak512mps506": "dsPIC33AK-MP_DFP"}   # EV17P63A: bench check not run yet (README)
 # Family of each part (how the .PIC is read, how the HEX is checked, what flash does after the verify);
 # a part not named here is a dsPIC33CK.
 FAMILY = {"dspic33ak512mps506": "ak"}
 
-# What the bench check was done with (dsPIC33CK-MC_DFP 1.11.412, dsPIC33AK-MP_DFP 1.7.283): the DFP a
-# later run reads must still give exactly these values, or the part is refused (exit 3) until it is
-# checked again.
+# The DFP values each part was checked with (dsPIC33CK-MC_DFP 1.11.412: on the bench; dsPIC33AK-MP_DFP
+# 1.7.283: read from the DFP, bench check not run yet): the DFP a later run reads must still give exactly
+# these values, or the part is refused (exit 3) until it is checked again.
 VERIFIED = {
     "dspic33ck256mc005": dict(device_id=0xA272, flash_words=0x2C000, cfg_begin=0x2BF00,
                               erase_page_words=1024, row_words=128, fsign_pc=0x2BF14, fsign_factory=0xFF7FFF),
     "dspic33ak512mps506": dict(device_id=0xA779, flash_begin_byte=0x800000, flash_end_byte=0x880000,
-                               cfg_begin_byte=0x7F3000, cfg_end_byte=0x7F48D4, erase_page_words=1024, row_words=128),
+                               cfg_begin_byte=0x7F3000, cfg_end_byte=0x7F48D4, erase_page_words=1024, row_words=128,
+                               fboot_byte=0x7F40D0, fbootbkup_byte=0x7F48D0, fboot_factory=0xFFFFFFFF),
 }
 
-# dsPIC33AK memory as pymcuprog 3.19.4.61 models it in its own dspic33ak512mps506.py, the values the
-# bench check ran with: 4-byte reads of flash, isolated page erase; the configuration words a memory of
+# dsPIC33AK boot mode words (DFP DCRDef FBOOT and its copy FBOOTBKUP): BTMODE bits 1:0 (11 Single Boot,
+# 10 Dual Boot, 01 Protected Dual Boot, 00 Reserved), PROG bit 2 (0 = programmed), bits 31:3 not
+# implemented (read 1). The Flash Programming Specification of the dsPIC33AK512MC510 / dsPIC33AK512MPS512
+# families (section 1.6, "Programming the FBOOT Configuration Register") says BTMODE cannot be written as
+# 11 or 00: Single Boot is set by erasing FBOOT. So a single-partition image has FBOOT / FBOOTBKUP absent
+# or erased (fboot_factory 0xFFFFFFFF), and a target is in Single Boot only with both erased. The field
+# layout is checked in the DFP (_parse_pic_ak); no value of these words is ever changed by the tool.
+AK_BOOT_WORDS = ("FBOOT", "FBOOTBKUP")
+AK_BOOT_FIELDS = [("BTMODE", 0x3), ("PROG", 0x1)]                    # in bit order from bit 0
+AK_BOOT_BTMODE = [("SINGLE", 0x3), ("DUAL", 0x2), ("DUALPROT", 0x1)]  # the DFP's BTMODE semantics
+AK_BOOT_IMPL = 0x7
+AK_BTMODE_TEXT = {3: "Single Boot", 2: "Dual Boot", 1: "Protected Dual Boot", 0: "Reserved"}
+
+# dsPIC33AK memory as pymcuprog 3.19.4.61 models it in its own dspic33ak512mps506.py, the values this flow
+# was written and tested against: 4-byte reads of flash, isolated page erase; the configuration words a memory of
 # 0x2000 bytes from the start of the DFP's configuration area, written in quad-words (16 bytes) and
 # erased by the bulk erase. The rest (Device ID, flash address / size, page and write size) comes from
 # the DFP (device_info_ak).
@@ -104,6 +119,9 @@ class Part:
     flash_end_byte: int = 0    # its end (exclusive)
     cfg_begin_byte: int = 0    # configuration-word sectors of that map: first byte
     cfg_end_byte: int = 0      # ... end of the last one (exclusive)
+    fboot_byte: int = 0        # FBOOT (DCRDef _addr), byte address; FBOOTBKUP its copy
+    fbootbkup_byte: int = 0
+    fboot_factory: int = 0     # their factory (erased) value, the only one a single-partition image may hold
 
     @property
     def dfp(self):
@@ -167,8 +185,12 @@ def _parse_pic_ak(text, name, pic, scripts):
     if not (prog and row and dev and space and sub and cfg):
         raise LookupError(f"{name}: Programming / ProgrammingRowSize / DeviceIDSector / ProgramSpace / single-partition "
                           f"ProgramSubspace / ConfigFuseSector not found in {pic or 'the .PIC'}")
+    boot = [_boot_word(text, n, name, pic) for n in AK_BOOT_WORDS]
+    if boot[0][1] != boot[1][1]:
+        raise LookupError(f"{name}: FBOOT / FBOOTBKUP factory values differ in {pic or 'the .PIC'}")
     num = lambda tag, a: int(re.search(r'edc:%s="(\d+)"' % a, tag).group(1))  #heredoc-ok
     return Part(name=name, pic=pic, scripts=scripts, family="ak",
+                fboot_byte=boot[0][0], fbootbkup_byte=boot[1][0], fboot_factory=boot[0][1],
                 device_id=_attr(dev.group(0), "value"),
                 flash_words=0, fsign_pc=None, fsign_factory=None,
                 erase_page_words=num(prog.group(0), "erasepagesize"),
@@ -179,9 +201,31 @@ def _parse_pic_ak(text, name, pic, scripts):
                 cfg_end_byte=max(_attr(t, "endaddr") for t in cfg))
 
 
+def _boot_word(text, word, name, pic):
+    """(byte address, factory value) of the DCRDef FBOOT / FBOOTBKUP, after checking that its fields are
+    the AK_BOOT_* layout (BTMODE bits 1:0 with the SINGLE / DUAL / DUALPROT values, PROG bit 2)."""
+    m = re.search(r'(<edc:DCRDef [^>]*edc:cname="%s"[^>]*>)(.*?)</edc:DCRDef>' % word, text, re.S)
+    if not m:
+        raise LookupError(f"{name}: DCRDef {word} not found in {pic or 'the .PIC'}")
+    tag, body = m.groups()
+    fields = [(f, int(mask, 16)) for f, mask in
+              re.findall(r'<edc:DCRFieldDef [^>]*?edc:cname="(\w+)"[^>]*?edc:mask="(0x[0-9A-Fa-f]+)"', body)]
+    btmode = re.search(r'<edc:DCRFieldDef [^>]*?edc:cname="BTMODE".*?</edc:DCRFieldDef>', body, re.S)
+    sem = [(c, int(v, 16)) for c, v in re.findall(
+        r'<edc:DCRFieldSemantic [^>]*?edc:cname="(\w+)"[^>]*?edc:when="\(field &amp; 0x3\) == (0x[0-9A-Fa-f]+)"',
+        btmode.group(0) if btmode else "")]
+    if fields != AK_BOOT_FIELDS or "AdjustPoint" in body or sem != AK_BOOT_BTMODE \
+            or _attr(tag, "impl") != AK_BOOT_IMPL:
+        raise LookupError(f"{name}: {word} in {pic or 'the .PIC'} is not laid out as this tool reads it (fields "
+                          f"{fields}, BTMODE values {sem}; expected {AK_BOOT_FIELDS}, {AK_BOOT_BTMODE}, impl "
+                          f"0x{AK_BOOT_IMPL:X})")
+    return _attr(tag, "_addr"), _attr(tag, "factorydefault")
+
+
 def _validate_ak(part):
     """dsPIC33AK: program flash a whole number of erase pages and of rows, the configuration sectors below
-    it and inside the config_words memory pymcuprog writes (AK_CONSTANTS), the bench-verified values."""
+    it and inside the config_words memory pymcuprog writes (AK_CONSTANTS), FBOOT / FBOOTBKUP inside that
+    memory, and the values in VERIFIED."""
     page, row = part.erase_page_words * AK_WORD_BYTES, part.row_words * AK_WORD_BYTES
     size = part.flash_end_byte - part.flash_begin_byte
     cfg_top = part.cfg_begin_byte + AK_CONSTANTS["config_words_size_bytes"]
@@ -194,6 +238,10 @@ def _validate_ak(part):
         (0 < part.cfg_begin_byte < part.cfg_end_byte <= cfg_top and cfg_top <= part.flash_begin_byte,
          f"configuration sectors 0x{part.cfg_begin_byte:X}-0x{part.cfg_end_byte:X} not inside 0x{part.cfg_begin_byte:X}"
          f"-0x{cfg_top:X} below the program flash"),
+        (all(a % AK_WORD_BYTES == 0 and part.cfg_begin_byte <= a and a + AK_WORD_BYTES <= cfg_top
+             for a in (part.fboot_byte, part.fbootbkup_byte)),
+         f"FBOOT 0x{part.fboot_byte:X} / FBOOTBKUP 0x{part.fbootbkup_byte:X} not words of 0x{part.cfg_begin_byte:X}"
+         f"-0x{cfg_top:X}"),
     ]
     return _verdict(part, [why for ok, why in checks if not ok])
 
@@ -201,9 +249,10 @@ def _validate_ak(part):
 def _verdict(part, bad):
     want = VERIFIED.get(part.name)
     if want is None:
-        bad.append("no bench-verified values (parts.VERIFIED)")
+        bad.append("no checked values (parts.VERIFIED)")
     else:
-        bad += [f"{k} 0x{getattr(part, k):X}, bench-verified 0x{v:X}" for k, v in want.items() if getattr(part, k) != v]
+        bad += [f"{k} 0x{getattr(part, k):X}, checked value 0x{v:X} (parts.VERIFIED)"
+                for k, v in want.items() if getattr(part, k) != v]
     if bad:
         raise LookupError(f"{part.name} ({part.pic}): " + "; ".join(bad))
     return part
@@ -314,8 +363,8 @@ def _install_ak(part):
     mine = device_info_ak(part, ChiperaseEffect)
     diff = [f"{k}={info.get(k)!r} (expected: {mine[k]!r})" for k in DEPENDS_AK if info.get(k) != mine[k]]
     if diff:
-        raise LookupError(f"pymcuprog's own device info for {part.name} differs from {part.dfp} / the bench-checked "
-                          f"values: {', '.join(diff)}: refused")
+        raise LookupError(f"pymcuprog's own device info for {part.name} differs from {part.dfp} / AK_CONSTANTS: "
+                          f"{', '.join(diff)}: refused")
     return f"pymcuprog's own {modname} (checked against {part.dfp})"
 
 

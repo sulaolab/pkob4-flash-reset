@@ -170,8 +170,8 @@ programming scripts. No Java and no MPLAB X tool process.
 - PKOB4-only options (`--fast`, `--debug`, `--retry`, `--probe`, `--probe-all` and the legacy timeouts) are
   refused by name with exit 1. They are not silently ignored.
 - Supported parts: **dsPIC33CK256MC005** (EV08P02A) and **dsPIC33AK512MPS506** (EV17P63A, see "dsPIC33AK512MPS506"
-  below). A part is added after the same bench check (flash a build HEX, verify, read-back, reset, boot banner).
-  No other dsPIC33AK Curiosity Nano is supported.
+  below). A part is added after the same bench check (flash a build HEX, verify, read-back, reset, boot banner);
+  the dsPIC33AK512MPS506's has not been run yet (see below). No other dsPIC33AK Curiosity Nano is supported.
 - What the wrapper adds to pymcuprog:
   - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
     Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
@@ -206,13 +206,41 @@ programming scripts. No Java and no MPLAB X tool process.
   - the HEX must lie inside the program flash 0x800000-0x87FFFF (single partition) and the configuration-word
     memory 0x7F3000-0x7F4FFF, or it is refused (exit 3) before USB. A dual-partition HEX falls outside and is
     refused.
+  - **Single Boot only.** FBOOT (0x7F40D0) and FBOOTBKUP (0x7F48D0) hold the boot mode: BTMODE bits 1:0 (11
+    Single, 10 Dual, 01 Protected Dual, 00 Reserved) and PROG bit 2. The Flash Programming Specification
+    (dsPIC33AK512MC510 / dsPIC33AK512MPS512 families, section 1.6) says BTMODE cannot be written as 11 or 00:
+    Single Boot is set by erasing FBOOT. So:
+    - in the HEX, each of them must be absent or 0xFFFFFFFF (bytes the HEX leaves out of a word count as FF).
+      Any other value -- Dual, Protected Dual, Reserved, a written Single, other bits -- is refused with exit 3
+      before USB, the fields named. The HEX is not changed.
+    - on the target, both are read before anything else is done, and both must be 0xFFFFFFFF. A chip in a
+      dual-partition mode is refused (exit 3, nothing erased, no backup taken): in that mode its second
+      partition (flash 0xC00000, configuration words 0x7FB000 in the DFP map) lies outside what this tool backs
+      up, writes and checks, so a full backup is not possible. Dual-boot targets are not supported; use
+      drag-and-drop or MPLAB X for them.
+    - the field layout is read from the DFP (DCRDef FBOOT / FBOOTBKUP) and checked; a DFP that lays them out
+      otherwise is refused.
   - pymcuprog's own device info (`dspic33ak512mps506.py`) is used and never built here; it must agree with the
-    DFP and with the bench-checked values (`parts.DEPENDS_AK`, `parts.AK_CONSTANTS`, `parts.VERIFIED` from
-    `dsPIC33AK-MP_DFP` 1.7.283: Device ID 0xA779, flash 0x800000-0x880000, configuration sectors
-    0x7F3000-0x7F48D4, 1024-word page, 128-word row), or the result is exit 3.
-  - `--backup-before` reads the flash **and** the configuration words, so the backup restores both.
+    DFP and with the values the flow was written against (`parts.DEPENDS_AK`, `parts.AK_CONSTANTS`,
+    `parts.VERIFIED` from `dsPIC33AK-MP_DFP` 1.7.283: Device ID 0xA779, flash 0x800000-0x880000, configuration
+    sectors 0x7F3000-0x7F48D4, 1024-word page, 128-word row, FBOOT 0x7F40D0 / FBOOTBKUP 0x7F48D0 erased
+    0xFFFFFFFF), or the result is exit 3.
+  - every read of a whole memory must come back as one segment of that memory (name, address, HEX address as
+    pymcuprog defines it) holding exactly its size: flash 0x80000 bytes (524288) from 0x800000, configuration
+    words 0x2000 bytes (8192) from 0x7F3000. pymcuprog 3.19.4.61 returns what the DFP script read without
+    checking its length, so the tool checks it: anything else (empty, short, not whole words, more segments) is
+    exit 3.
+  - `--backup-before` reads the flash **and** the configuration words (532480 bytes), so the backup restores
+    both. Before the erase, the backup file is read back and compared byte for byte with what was read: it must
+    hold exactly 0x7F3000-0x7F4FFF and 0x800000-0x87FFFF. An incomplete read or a file that does not read back
+    stops the run (exit 3) before anything is erased; do not use that file.
   - after the verify, the configuration words are read back: every word the HEX writes must read back as
     written (else exit 3), and any other word that is not blank is named in a warning (named only).
+  - **Configuration-word protection.** The tool writes the configuration words of the HEX as they are and
+    never changes them. Some protection settings in them (code protection, write protection, a boot or
+    debug lock) can make the chip impossible to program again or to restore from a backup with this tool, or
+    at all. The intended target is the ordinary development Curiosity Nano with no protection set; Secure
+    Boot and permanent protection are out of scope. Check the configuration words of a HEX before flashing it.
   - bench check: **not run yet** (the board was not connected when this was written).
 - `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
   erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,

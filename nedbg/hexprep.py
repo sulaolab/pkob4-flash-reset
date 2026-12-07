@@ -6,8 +6,10 @@ The FSIGN double-word is FSIGN and the word after it (written together: 2-word l
   - FSIGN = factory and the next word blank / absent (a read-back backup of a good chip): kept
   - anything else:                                    refused (the chip would not boot)
 
-dsPIC33AK (part.family "ak", see prepare_ak): no FSIGN and nothing is added; the HEX is only checked to
-lie inside the program flash and the configuration-word memory pymcuprog writes.
+dsPIC33AK (part.family "ak", see prepare_ak): no FSIGN and nothing is added or changed; the HEX is only
+checked to lie inside the program flash and the configuration-word memory pymcuprog writes, and to leave
+FBOOT / FBOOTBKUP absent or erased (Single Boot; parts.AK_BOOT_*). ak_check_backup reads a backup HEX
+back and compares it with what was read from the chip.
 """
 from intelhex import IntelHex
 
@@ -76,9 +78,43 @@ def ak_ranges(part):
             ("program flash", part.flash_begin_byte, part.flash_end_byte)]
 
 
+def ak_memory(part, name):
+    """(first byte, size) of pymcuprog's dsPIC33AK memory `name` ("config_words" or "flash")."""
+    _, lo, hi = ak_ranges(part)[{"config_words": 0, "flash": 1}[name]]
+    return lo, hi - lo
+
+
+# Why only an erased FBOOT / FBOOTBKUP is taken (parts.AK_BOOT_*), quoted in both refusals.
+AK_SINGLE_BOOT = ("this tool handles Single Boot (single partition) only, which is FBOOT and FBOOTBKUP left "
+                  "erased: BTMODE cannot be written as 11 (Single) or 00 (Reserved), Single Boot is set by erasing "
+                  "FBOOT (Flash Programming Specification, section 1.6)")
+
+
+def ak_boot_text(value):
+    """FBOOT / FBOOTBKUP value -> its fields, e.g. "BTMODE 10 = Dual Boot, PROG 0 = programmed"."""
+    mode, prog = value & 0x3, (value >> 2) & 1
+    text = (f"BTMODE {mode:02b} = {parts.AK_BTMODE_TEXT[mode]}, PROG {prog} = "
+            f"{'not programmed' if prog else 'programmed'}")
+    if value | parts.AK_BOOT_IMPL != 0xFFFFFFFF:
+        text += ", unimplemented bits not 1"
+    return text
+
+
+def ak_boot_problems(words, part):
+    """["FBOOT 0x7F40D0 = 0x... (fields)", ...] for each of FBOOT / FBOOTBKUP that `words` {byte address:
+    32-bit value} holds with a value other than erased; [] when both are absent or erased."""
+    out = []
+    for name, ad in zip(parts.AK_BOOT_WORDS, (part.fboot_byte, part.fbootbkup_byte)):
+        v = words.get(ad)
+        if v is not None and v != part.fboot_factory:
+            out.append(f"{name} 0x{ad:06X} = 0x{v:08X} ({ak_boot_text(v)})")
+    return out
+
+
 def prepare_ak(ih, path, part):
     """{byte address: 32-bit value} of the configuration words the HEX writes (bytes the HEX leaves out
-    read 0xFF, as pymcuprog pads them). ValueError when any data lies outside ak_ranges(part)."""
+    read 0xFF, as pymcuprog pads them). ValueError when any data lies outside ak_ranges(part), or FBOOT /
+    FBOOTBKUP is in the HEX with a value other than erased (ak_boot_problems)."""
     ranges = ak_ranges(part)
     for start, stop in ih.segments():
         if not any(lo <= start and stop <= hi for _, lo, hi in ranges):
@@ -90,7 +126,33 @@ def prepare_ak(ih, path, part):
     words = {}
     for a in sorted({a - a % W for a in data if isinstance(a, int) and lo <= a < hi}):
         words[a] = sum(data.get(a + i, 0xFF) << (8 * i) for i in range(W))
+    bad = ak_boot_problems(words, part)
+    if bad:
+        raise ValueError(f"{path}: the HEX writes {'; '.join(bad)}: refused before the target is touched; "
+                         f"{AK_SINGLE_BOOT}. Dual-partition images are not supported (the HEX is not changed)")
     return words
+
+
+def ak_words(data, base):
+    """{byte address: 32-bit word} of raw bytes read from byte address `base` (whole words only)."""
+    return {base + o: ak_word(data, o) for o in range(0, len(data) - len(data) % W, W)}
+
+
+def ak_check_backup(path, regions):
+    """Read the backup HEX `path` back and compare it with what was read from the chip, regions [(first
+    byte, data)]: the file must hold exactly those address ranges, byte for byte. Returns the number of
+    bytes; ValueError otherwise."""
+    ih = IntelHex()
+    ih.fromfile(path, format="hex")
+    spans = lambda segs: ", ".join(f"0x{a:X}-0x{b - 1:X}" for a, b in segs) or "nothing"
+    want = sorted((lo, lo + len(d)) for lo, d in regions)
+    got = sorted(ih.segments())
+    if got != want:
+        raise ValueError(f"{path} holds {spans(got)}, not {spans(want)}")
+    for lo, d in regions:
+        if bytes(ih.tobinarray(start=lo, size=len(d))) != bytes(d):
+            raise ValueError(f"{path}: 0x{lo:X}-0x{lo + len(d) - 1:X} is not what was read from the chip")
+    return sum(len(d) for _, d in regions)
 
 
 
