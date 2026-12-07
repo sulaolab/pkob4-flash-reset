@@ -17,7 +17,10 @@ sys.path.insert(0, ROOT)
 
 import vendor_sync  # noqa: E402
 
-RULES = ["flash_pkob4 text eol=lf", "reset_pkob4 text eol=lf", "read_udid_pkob4 text eol=lf", "*.cmd text eol=crlf"]
+RULES = ["flash_pkob4 text eol=lf", "reset_pkob4 text eol=lf", "read_udid_pkob4 text eol=lf", "*.cmd text eol=crlf",
+         "flash_nedbg text eol=lf", "reset_nedbg text eol=lf"]
+CMD = RULES[3]
+LF_RULES = [r for r in RULES if r != CMD]  # the LF shims
 
 
 class GitAttributes(unittest.TestCase):
@@ -63,9 +66,9 @@ class GitAttributes(unittest.TestCase):
 
     def test_check_fails_for_an_empty_or_unrelated_gitattributes(self):  # review round 2, P2-5
         # An unrelated file that already says `* eol=crlf` does give the .cmd files CRLF, so only the
-        # three LF shims are reported there; an empty file lacks all four.
+        # LF shims are reported there; an empty file lacks all the rules.
         for what, data, lacking in (("empty", b"", RULES),
-                                    ("unrelated", b"* text=auto eol=crlf\n*.png binary\n", RULES[:3])):
+                                    ("unrelated", b"* text=auto eol=crlf\n*.png binary\n", LF_RULES)):
             with self.subTest(what):
                 self.put(data)
                 rc, out = self.run_sync("--check")
@@ -75,7 +78,8 @@ class GitAttributes(unittest.TestCase):
                     self.assertEqual(r in out, r in lacking, r)
 
     def test_check_reports_only_the_rules_that_are_lacking(self):
-        self.put(b"flash_pkob4 text eol=lf\nreset_pkob4 text eol=lf\n*.cmd text eol=crlf\n")
+        self.put(b"flash_pkob4 text eol=lf\nreset_pkob4 text eol=lf\n*.cmd text eol=crlf\n"
+                 b"flash_nedbg text eol=lf\nreset_nedbg text eol=lf\n")
         rc, out = self.run_sync("--check")
         self.assertEqual(rc, 1)
         self.assertIn("missing or overridden: read_udid_pkob4 text eol=lf;", out)
@@ -83,7 +87,8 @@ class GitAttributes(unittest.TestCase):
 
     def test_check_accepts_the_rules_in_any_order_spacing_and_with_extras(self):
         self.put(b"# mine\n*.cmd   eol=crlf  text\n\nread_udid_pkob4 eol=lf text\n"
-                 b"reset_pkob4\ttext\teol=lf\nflash_pkob4 text eol=lf -diff\n*.hex binary\n")
+                 b"reset_pkob4\ttext\teol=lf\nflash_pkob4 text eol=lf -diff\n*.hex binary\n"
+                 b"reset_nedbg text eol=lf\nflash_nedbg eol=lf text\n")
         self.assertEqual(self.run_sync("--check")[0], 0)
 
     def test_a_later_conflicting_rule_for_the_same_file_fails_the_check(self):
@@ -101,9 +106,9 @@ class GitAttributes(unittest.TestCase):
         self.put(("\n".join(RULES) + "\n* text eol=crlf\n").encode())
         rc, out = self.run_sync("--check")
         self.assertEqual(rc, 1)
-        for r in RULES[:3]:  # the three LF shims now come out CRLF
+        for r in LF_RULES:  # the LF shims now come out CRLF
             self.assertIn(r, out)
-        self.assertNotIn(RULES[3], out)  # *.cmd is CRLF either way
+        self.assertNotIn(CMD, out)  # *.cmd is CRLF either way
 
     def test_an_earlier_broad_glob_is_overridden_by_the_specific_rules(self):
         self.put(("* text eol=crlf\n" + "\n".join(RULES) + "\n").encode())
@@ -163,10 +168,13 @@ class RuntimeFiles(unittest.TestCase):
     (ImportError on the first CK flash), not at --check, unless RUNTIME lists it."""
 
     def test_runtime_lists_every_package_module_and_the_cli(self):
-        mods = sorted("pkob4/" + f for f in os.listdir(os.path.join(ROOT, "pkob4")) if f.endswith(".py"))
-        self.assertEqual(sorted(r for r in vendor_sync.RUNTIME if r.startswith("pkob4/")), mods)
+        for pkg in ("pkob4", "nedbg"):
+            mods = sorted(f"{pkg}/" + f for f in os.listdir(os.path.join(ROOT, pkg)) if f.endswith(".py"))
+            self.assertEqual(sorted(r for r in vendor_sync.RUNTIME if r.startswith(f"{pkg}/")), mods)
         self.assertIn("pkob4/ops_ck.py", vendor_sync.RUNTIME)
-        self.assertEqual(len(vendor_sync.RUNTIME), 15)
+        self.assertEqual(len(vendor_sync.RUNTIME), 25)
+        shims = sorted(r for r in vendor_sync.RUNTIME if "." not in r or r.endswith(".cmd"))
+        self.assertEqual(sorted(vendor_sync.SHIM_EOL), shims)  # every shim has its line-ending rule
         for r in vendor_sync.RUNTIME:
             self.assertTrue(os.path.isfile(os.path.join(ROOT, r)), r)
 

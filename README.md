@@ -1,5 +1,7 @@
 # pkob4 (Python) -- Java-free flash / reset / UDID for dsPIC33AK Curiosity boards
 
+(Curiosity Nano boards, which have an nEDBG: see [`flash_nedbg` / `reset_nedbg`](#nedbg-curiosity-nano-flash_nedbg--reset_nedbg).)
+
 Drop-in replacement for the retired `flash_pkob4.exe` / `reset_pkob4.exe` / `read_udid_pkob4.exe`
 (35 MB each, which drove MPLAB X `mdb` / `ipecmdboost` Java). This version talks to the PKOB4
 directly over USB (GEN4 protocol, WinUSB via libusb). No Java and no MPLAB X tool process is started.
@@ -138,8 +140,89 @@ python pkob4_cli.py dbg --serial <SN> detach            # = run and end
 - `step [N]` = N single instruction steps, printing the PC after each. A step into a call goes into it.
 - Not yet: software or data breakpoints, source-line step / step over, symbols, dsPIC33CK.
 
+## nEDBG (Curiosity Nano): `flash_nedbg` / `reset_nedbg`
+Curiosity Nano boards carry an nEDBG, not a PKOB4. For these, `flash_nedbg` / `reset_nedbg` drive the
+nEDBG through [pymcuprog](https://pypi.org/project/pymcuprog/) (Microchip, MIT, pip) with the DFP's own
+programming scripts. No Java and no MPLAB X tool process.
+
+    python -m pip install -r requirements-nedbg.txt          # pymcuprog, intelhex (separate from requirements.txt)
+    flash_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005 --hex app.hex --reset-after-flash
+    reset_nedbg --serial MC020162801RYN000270 --device dsPIC33CK256MC005
+    flash_nedbg --list                                         # connected nEDBG serials (no target contact)
+
+- Options: `--serial` (the nEDBG USB serial, in full), `--device` (required), `--hex`, `--reset-after-flash`,
+  `--backup-before OUT.hex` (read the whole flash first; it may not name the `--hex` file -- relative / absolute
+  path, letter case and links are compared -- or exit 1 before USB), `--dry-run` (check the arguments, the HEX
+  and the DFP; nothing is sent), `--allow-untested-pymcuprog`, `--verbose`. No abbreviations; an unknown option is exit 1. The exit codes are the ones above
+  (0 / 1 / 2 / 3 / 5 / 6).
+- Python: `NEDBG_PYTHON`, else `PKOB4_PYTHON`, else `python`. Install `requirements-nedbg.txt` into a venv of
+  its own and point `NEDBG_PYTHON` at it, so that pymcuprog's dependencies never change the PKOB4 tool's
+  Python. The PKOB4 tool does not import pymcuprog.
+- Versions: pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 are pinned; they are the versions checked on the
+  board. `flash_nedbg` refuses another version (exit 1, before USB) unless `--allow-untested-pymcuprog` is
+  given, and then warns; `reset_nedbg` only warns. A missing package is exit 2. Each operation starts by printing the pymcuprog / pyedbglib
+  versions, the DFP (folder and version) and where the device info came from.
+- Board selection: `--serial` is required and must be the full serial. pyedbglib itself matches a serial
+  *suffix*, so the serial must also be the suffix of exactly one connected nEDBG. Otherwise the result is
+  exit 1, and nothing is opened. Only the nEDBG's HID interface is used, never its CDC (COM) port, so a
+  serial-monitor on the console keeps running. `--list` only enumerates USB HID: no session, no reset.
+- PKOB4-only options (`--fast`, `--debug`, `--retry`, `--probe`, `--probe-all` and the legacy timeouts) are
+  refused by name with exit 1. They are not silently ignored.
+- Supported parts: **dsPIC33CK256MC005** (EV08P02A) only. A part is added after the same bench check (flash
+  a build HEX, verify, FSIGN read-back, reset, boot banner). The dsPIC33AK Curiosity Nanos are not supported
+  yet.
+- What the wrapper adds to pymcuprog:
+  - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
+    Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
+    The DFP values are first checked:
+    - program memory must be whole 1024-word erase pages and 128-word rows;
+    - FSIGN must lie inside the configuration-word area (0x2BF00-0x2BFFF) and on a double-word boundary;
+    - pymcuprog's write size must be one double-word;
+    - the values must be the bench-verified ones (`parts.VERIFIED`, from `dsPIC33CK-MC_DFP` 1.11.412: Device ID
+      0xA272, program memory 0x2C000, configuration area from 0x2BF00, 1024-word page, 128-word row, FSIGN
+      0x2BF14 = 0xFF7FFF). A later DFP that changes any of them is refused until it is checked on a board.
+
+    Why the double-word matters: dsPIC33CK flash is written in ECC double-words, and a double-word can be
+    written only once after an erase. A part that fails these checks gives exit 3. If a future pymcuprog
+    ships its own device info for the part, that definition is used and never replaced, but only when every
+    field the flow depends on (`parts.DEPENDS`: Device ID, size, flash address, page / write / read size,
+    isolated erase, chip-erase effect, architecture, interface) agrees with the values built from the DFP.
+    If one differs or is missing, the result is exit 3.
+  - the DFP scripts path (`scripts/<part>/`).
+  - **FSIGN** (PC 0x2BF14, factory 0xFF7FFF). The ROM does not boot the chip without it. An XC-DSC HEX does
+    not carry it and pymcuprog's bulk erase leaves it blank. `flash_nedbg` therefore adds the factory
+    value to the image when the HEX lacks it, keeps it when the HEX holds exactly that value (a read-back
+    backup), and refuses any other value before anything is erased. The value is added to a temporary
+    copy; the given HEX is never changed. The bulk erase is not relied on to restore FSIGN, unlike the
+    PKOB4 tool's EraseChip. Exit 0 requires both the full verify and a separate FSIGN read-back to pass.
+- `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
+  erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
+  the target gets a reset pulse. If that pulse fails too, the exit code is 6.
+- Cleanup: whatever is up is taken down, every step attempted even when an earlier one failed -- the session
+  (or a session whose start failed half way: pymcuprog's own `session_active` / device model is what is
+  believed), then the tool connection, then the USB handle if pyedbglib still holds it. A cleanup failure never
+  hides the original error (the message quotes it first); one that may leave the target held (end of session,
+  stop of a partly started session, reset release) makes the exit code 6, also after a successful write.
+- A session that started is taken down by pymcuprog's own end_session (or its release, which ends the
+  session); the device model pymcuprog keeps afterwards is never stopped a second time. Only a session whose
+  start failed half way gets the extra `programmer.stop()`.
+- What is in the flash is reported apart from the cleanup: an erase that did not finish says
+  `flash: UNKNOWN ...` (erased in part, in whole or not at all); an error after the erase says
+  `flash: ERASED ... the old firmware is gone`, even when the reset pulse and the cleanup worked. A FSIGN
+  read-back that fails is reported as not known, apart from a read-back value that is not the factory one.
+  The tool never checks that the firmware starts; look at the console for that.
+- Without `--reset-after-flash` the target still starts when the session ends, because pymcuprog
+  releases MCLR. This was seen on EV08P02A: the boot banner and the audio both came up.
+- Bench check on EV08P02A, 2026-12-07:
+  - a build HEX was flashed twice in a row (FSIGN added): write 15 s + verify 13 s, 30 s in total;
+  - a read-back backup was restored (FSIGN kept): write 37 s + verify 35 s;
+  - every run passed the FSIGN read-back, showed the boot banner (Build ID), and had the audio
+    passthrough running with TDM blocks advancing and miss=0;
+  - java_watch reported NO JAVA for every run.
+
 ## Tests / vendoring
-- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 (no hardware).
+- `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 and a fake
+  pymcuprog (no hardware; pymcuprog itself is only needed for the two tests that compare with it).
 - `python vendor_sync.py <repo>/buildtools/_flash_reset_tools` copies the runtime files into a firmware repo
   and makes sure its `.gitattributes` really makes the shims LF and the `.cmd` files CRLF (creates it, or appends
   the rules that do not take effect to an existing one, and re-checks). "Takes effect" is judged by `git check-attr`

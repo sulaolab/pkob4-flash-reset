@@ -1,0 +1,6 @@
+# nEDBG tool only (flash_nedbg / reset_nedbg); the PKOB4 tool needs requirements.txt
+# Pinned to the versions checked on the board (EV08P02A, 2026-12-07); another version runs with a warning.
+# Install into its own venv (NEDBG_PYTHON) so pymcuprog's dependencies never change the PKOB4 tool's Python.
+pymcuprog==3.19.4.61
+pyedbglib==2.24.2.18
+intelhex>=2.3
