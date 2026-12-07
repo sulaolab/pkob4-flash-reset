@@ -154,21 +154,51 @@ programming scripts. No Java and no MPLAB X tool process.
   `--backup-before OUT.hex` (read the whole flash first), `--dry-run` (check the arguments, the HEX and the DFP;
   nothing is sent), `--verbose`. No abbreviations; an unknown option is exit 1. The exit codes are the ones above
   (0 / 1 / 2 / 3 / 5 / 6).
-- Python: `NEDBG_PYTHON`, else `PKOB4_PYTHON`, else `python`.
+- Python: `NEDBG_PYTHON`, else `PKOB4_PYTHON`, else `python`. Install `requirements-nedbg.txt` into a venv of
+  its own and point `NEDBG_PYTHON` at it, so that pymcuprog's dependencies never change the PKOB4 tool's
+  Python. The PKOB4 tool does not import pymcuprog.
+- Versions: pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 are pinned; they are the versions checked on the
+  board. Another version runs, with a warning. Each operation starts by printing the pymcuprog / pyedbglib
+  versions, the DFP (folder and version) and where the device info came from.
+- Board selection: `--serial` is required and must be the full serial. pyedbglib itself matches a serial
+  *suffix*, so the serial must also be the suffix of exactly one connected nEDBG. Otherwise the result is
+  exit 1, and nothing is opened. Only the nEDBG's HID interface is used, never its CDC (COM) port, so a
+  serial-monitor on the console keeps running. `--list` only enumerates USB HID: no session, no reset.
+- PKOB4-only options (`--fast`, `--debug`, `--retry`, `--probe`, `--probe-all` and the legacy timeouts) are
+  refused by name with exit 1. They are not silently ignored.
 - Supported parts: **dsPIC33CK256MC005** (EV08P02A) only. A part is added after the same bench check (flash
   a build HEX, verify, FSIGN read-back, reset, boot banner). The dsPIC33AK Curiosity Nanos are not supported
   yet.
 - What the wrapper adds to pymcuprog:
   - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
     Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
+    The DFP values are first checked:
+    - program memory must be whole 1024-word erase pages and 128-word rows;
+    - FSIGN must lie inside the configuration-word area (0x2BF00-0x2BFFF) and on a double-word boundary;
+    - pymcuprog's write size must be one double-word.
+
+    Why the double-word matters: dsPIC33CK flash is written in ECC double-words, and a double-word can be
+    written only once after an erase. A part that fails these checks gives exit 3. If a future pymcuprog
+    ships its own device info for the part, that definition is used and never replaced, but only when its
+    Device ID and size agree with the DFP. If they disagree, the result is exit 3.
   - the DFP scripts path (`scripts/<part>/`).
   - **FSIGN** (PC 0x2BF14, factory 0xFF7FFF). The ROM does not boot the chip without it. An XC-DSC HEX does
     not carry it and pymcuprog's bulk erase leaves it blank. `flash_nedbg` therefore adds the factory
     value to the image when the HEX lacks it, keeps it when the HEX holds exactly that value (a read-back
-    backup), and refuses any other value. After the write it reads FSIGN back.
+    backup), and refuses any other value before anything is erased. The value is added to a temporary
+    copy; the given HEX is never changed. The bulk erase is not relied on to restore FSIGN, unlike the
+    PKOB4 tool's EraseChip. Exit 0 requires both the full verify and a separate FSIGN read-back to pass.
 - `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
   erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
   the target gets a reset pulse. If that pulse fails too, the exit code is 6.
+- Without `--reset-after-flash` the target still starts when the session ends, because pymcuprog
+  releases MCLR. This was seen on EV08P02A: the boot banner and the audio both came up.
+- Bench check on EV08P02A, 2026-12-07:
+  - a build HEX was flashed twice in a row (FSIGN added): write 15 s + verify 13 s, 30 s in total;
+  - a read-back backup was restored (FSIGN kept): write 37 s + verify 35 s;
+  - every run passed the FSIGN read-back, showed the boot banner (Build ID), and had the audio
+    passthrough running with TDM blocks advancing and miss=0;
+  - java_watch reported NO JAVA for every run.
 
 ## Tests / vendoring
 - `python -m unittest discover -s tests -v` -- failure paths and exit codes with a fake PKOB4 and a fake

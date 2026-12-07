@@ -4,10 +4,18 @@
   reset_nedbg  --serial SN --device D [--dry-run]
   flash_nedbg / reset_nedbg --list        connected nEDBG serials (no target contact)
 
-SN is the nEDBG USB serial (for example MC020162801RYN000270), matched in full. --device is
-required: pymcuprog needs the part to load the DFP scripts, and the part's Device ID is checked
-before anything is erased. Every option must be spelt out (no abbreviations); any other option is
-an error (exit 1) and nothing is done.
+SN is the nEDBG USB serial (for example MC020162801RYN000270), matched in full and required: no
+other board is ever picked (pyedbglib itself matches a serial SUFFIX, so the serial must also be the
+suffix of exactly one connected nEDBG). --device is required: pymcuprog needs the part to load the
+DFP scripts, and the part's Device ID is checked before anything is erased. Every option must be
+spelt out (no abbreviations); any other option is an error (exit 1) and nothing is done. PKOB4-only
+options (--fast, --debug, --retry, --probe, ...) are refused by name. --list only enumerates USB HID:
+no session, no target contact, no reset. Only the nEDBG's HID interface is used, never its CDC (COM)
+port, so a serial-monitor on the board's console keeps running.
+
+Tested with pymcuprog 3.19.4.61 / pyedbglib 2.24.2.18 (pinned in requirements-nedbg.txt); another
+version gives a warning. The pymcuprog / pyedbglib versions, the DFP and the source of the device info
+are printed at the start of every operation.
 
 flash: Device ID check -> (backup) -> bulk erase -> write -> verify -> FSIGN read-back
 (-> reset). The FSIGN factory value is added to the image when the HEX does not carry it
@@ -35,6 +43,10 @@ from . import hexprep, parts
 
 OK, USAGE_ERR, NOT_FOUND, FAILED, UNEXPECTED, LEAVE_FAILED = 0, 1, 2, 3, 5, 6
 TOOL_NAME = "nedbg"
+TESTED = {"pymcuprog": "3.19.4.61", "pyedbglib": "2.24.2.18"}
+# flash_pkob4 / reset_pkob4 options this tool does not have: refused by name (exit 1), not ignored.
+PKOB4_ONLY = ("--fast", "--debug", "--retry", "--probe", "--probe-all",
+              "--timeout", "--warm-timeout", "--cold-timeout", "--reset-device")
 
 
 class Fail(Exception):
@@ -58,6 +70,10 @@ def _parser(prog, flash):
 
 
 def _parse(ap, argv, flash):
+    pk = sorted({x.split("=", 1)[0] for x in argv if x.split("=", 1)[0] in PKOB4_ONLY})
+    if pk:
+        raise Fail(USAGE_ERR, f"{ap.prog}: {', '.join(pk)}: PKOB4-only option(s), not supported for the nEDBG; "
+                              f"nothing was done")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:  # argparse: --help is 0, an error is 2; an argument error is exit 1 here
@@ -74,7 +90,9 @@ def _parse(ap, argv, flash):
         part = parts.find(a.device)
     except ValueError as e:
         raise Fail(USAGE_ERR, f"{ap.prog}: {e}")
-    except (FileNotFoundError, LookupError, OSError) as e:
+    except LookupError as e:  # the DFP is there but its values do not fit (parts.validate)
+        raise Fail(FAILED, f"{ap.prog}: {e}")
+    except (FileNotFoundError, OSError) as e:
         raise Fail(NOT_FOUND, f"{ap.prog}: {e}")
     return a, part
 
@@ -92,6 +110,17 @@ def _pymcuprog():
 # Seams for the tests (a fake Backend); nothing else replaces them.
 def _load():
     return _pymcuprog()
+
+
+def _versions():
+    from importlib import metadata
+    got = {}
+    for pkg in TESTED:
+        try:
+            got[pkg] = metadata.version(pkg)
+        except metadata.PackageNotFoundError:
+            got[pkg] = "unknown"
+    return got
 
 
 def _tools(Backend):
@@ -116,7 +145,22 @@ class Session:
         found = [sn for sn, _ in _tools(Backend)]
         if serial.upper() not in (s.upper() for s in found):
             raise Fail(NOT_FOUND, f"nEDBG {serial} not connected (connected: {', '.join(found) or 'none'})")
-        parts.install_device_info(part)
+        # pyedbglib connects to the tool whose serial ENDS with the given string: make sure that is one tool
+        same = [s for s in found if s.lower().endswith(serial.lower())]
+        if len(same) != 1:
+            raise Fail(USAGE_ERR, f"nEDBG serial {serial} is the end of {len(same)} connected serials "
+                                  f"({', '.join(same)}): refused, nothing was opened")
+        try:
+            source = parts.install_device_info(part)
+        except LookupError as e:
+            raise Fail(FAILED, str(e))
+        vers = _versions()
+        log(", ".join(f"{k} {v}" for k, v in vers.items()) + f"; DFP {part.dfp}; "
+            f"device info: {source}")
+        off = [f"{k} {vers[k]} (tested {v})" for k, v in TESTED.items() if vers[k] != v]
+        if off:
+            print(f"warning: untested {', '.join(off)}: python -m pip install -r requirements-nedbg.txt",
+                  file=sys.stderr)
         self.b = Backend()
         self.log = log
         self.in_session = False

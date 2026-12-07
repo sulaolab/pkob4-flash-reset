@@ -21,12 +21,17 @@ from intelhex import IntelHex  # noqa: E402
 from nedbg import cli, hexprep, parts  # noqa: E402
 
 PIC = """<edc:PIC edc:name="dsPIC33CK256MC005">
+  <edc:Programming edc:erasepagesize="1024" edc:haschecksum="false" edc:memtech="ee" edc:pagesize="1024">
+  <edc:ProgrammingRowSize edc:nzsize="1024" edc:progop="rowerase" edc:sizeunits="words"/>
+  <edc:ProgrammingRowSize edc:nzsize="128" edc:progop="pgm" edc:sizeunits="words"/>
+  </edc:Programming>
   <edc:DeviceIDSector edc:beginaddr="0xff0000" edc:endaddr="0xff0002" edc:mask="0xffff0000" edc:value="0xa2720000"/>
   <edc:WORMHoleSector edc:beginaddr="0x2bf00" edc:endaddr="0x2c000" edc:regionid="cfgmem"/>
   <edc:DCRDef edc:_addr="0x2bf14" edc:cname="FSIGN" edc:desc="FSIGN" edc:factorydefault="0xff7fff" edc:impl="0xffffff"/>
 </edc:PIC>
 """
-PART = parts.parse_pic(PIC, "dspic33ck256mc005", "x.PIC", "scripts")
+PIC_PATH = os.path.join("packs", "dsPIC33CK-MC_DFP", "1.11.412", "edc", "DSPIC33CK256MC005.PIC")
+PART = parts.validate(parts.parse_pic(PIC, "dspic33ck256mc005", PIC_PATH, "scripts"))
 SERIAL = "MC020162801RYN000270"
 FSIGN_HEX = 0x2BF14 * 2
 
@@ -136,8 +141,9 @@ class CliCase(unittest.TestCase):
         self.hex = os.path.join(self.tmp, "app.hex")
         write_hex(self.hex, {0x0: 0x040200, 0x2: 0x000000, 0x200: 0x123456})
         self.rec = Rec()
-        for target, kw in ((cli, dict(_load=lambda: self.rec.mods)),
-                           (parts, dict(find=mock.Mock(return_value=PART), install_device_info=mock.Mock())),
+        for target, kw in ((cli, dict(_load=lambda: self.rec.mods, _versions=lambda: dict(cli.TESTED))),
+                           (parts, dict(find=mock.Mock(return_value=PART),
+                                        install_device_info=mock.Mock(return_value="built from x (DFP y)"))),
                            (cli.time, dict(sleep=lambda s: None))):
             p = mock.patch.multiple(target, **kw)
             p.start()
@@ -167,6 +173,30 @@ class Flash(CliCase):
         self.assertIn("verify PASS", out)
         self.assertIn("FSIGN FF7FFF (factory)", out)
         parts.install_device_info.assert_called_once_with(PART)
+        self.assertIn("[flash_nedbg] pymcuprog 3.19.4.61, pyedbglib 2.24.2.18; DFP dsPIC33CK-MC_DFP 1.11.412; "
+                      "device info: built from x (DFP y)", out)
+        self.assertEqual(err, "")  # tested versions: no warning
+
+    def test_the_original_hex_is_not_changed(self):
+        with open(self.hex, "rb") as fh:
+            before = fh.read()
+        self.assertEqual(self.flash()[0], 0)
+        with open(self.hex, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertEqual(hexprep._word(self.rec.written, FSIGN_HEX), (True, 0xFF7FFF))  # only the copy has it
+
+    def test_an_untested_pymcuprog_warns_but_runs(self):
+        with mock.patch.object(cli, "_versions", return_value={"pymcuprog": "3.20.0", "pyedbglib": "2.24.2.18"}):
+            rc, _, err = self.flash()
+        self.assertEqual(rc, 0)
+        self.assertIn("warning: untested pymcuprog 3.20.0 (tested 3.19.4.61)", err)
+
+    def test_device_info_that_disagrees_with_the_dfp_is_3_before_any_session(self):
+        with mock.patch.object(parts, "install_device_info", side_effect=LookupError("differs from the DFP")):
+            rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("differs from the DFP", err)
+        self.assertEqual(self.rec.ops, [])
 
     def test_reset_after_flash_releases_the_target(self):
         rc, out, _ = self.flash("--reset-after-flash")
@@ -232,6 +262,14 @@ class Flash(CliCase):
         self.assertIn("not connected", err)
         self.assertEqual(self.rec.ops, [])
 
+    def test_a_serial_that_ends_another_connected_serial_is_refused(self):
+        # pyedbglib connects to the tool whose serial ENDS with the string: two candidates -> neither
+        self.rec.tools = [SERIAL, "XY" + SERIAL]
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 1)
+        self.assertIn("end of 2 connected serials", err)
+        self.assertEqual(self.rec.ops, [])
+
     def test_a_serial_suffix_is_not_enough(self):
         rc, _, _ = self.run_cli("flash", "--serial", SERIAL[-6:], "--device", "dsPIC33CK256MC005", "--hex", self.hex)
         self.assertEqual(rc, 2)
@@ -263,6 +301,7 @@ class Flash(CliCase):
         rc, out, _ = self.run_cli("flash", "--list")
         self.assertEqual(rc, 0)
         self.assertEqual([ln.split()[0] for ln in out.splitlines()], self.rec.tools)
+        self.assertEqual(self.rec.ops, [])  # no session, no target contact, no reset
         self.rec.tools = []
         self.assertEqual(self.run_cli("reset", "--list")[0], 3)
 
@@ -280,6 +319,21 @@ class Arguments(CliCase):
                 self.rec.ops.clear()
                 self.assertEqual(self.run_cli(*argv)[0], 1)
                 self.assertEqual(self.rec.ops, [])
+
+    def test_pkob4_only_options_are_refused_by_name(self):
+        for opt in (["--fast"], ["--debug"], ["--retry", "2"], ["--retry=2"], ["--probe"], ["--timeout", "9"]):
+            with self.subTest(opt):
+                rc, _, err = self.flash(*opt)
+                self.assertEqual(rc, 1)
+                self.assertIn("PKOB4-only", err)
+                self.assertEqual(self.rec.ops, [])
+        self.assertEqual(self.run_cli("reset", "--serial", SERIAL, "--device", "x", "--fast")[0], 1)
+
+    def test_a_dfp_that_does_not_fit_is_3(self):
+        with mock.patch.object(parts, "find", side_effect=LookupError("FSIGN not on a double-word boundary")):
+            rc, _, err = self.run_cli("reset", "--serial", SERIAL, "--device", "dsPIC33CK256MC005")
+        self.assertEqual(rc, 3)
+        self.assertIn("double-word", err)
 
     def test_unsupported_part_is_1(self):
         with mock.patch.object(parts, "find", side_effect=ValueError("--device x: not supported")):
@@ -369,8 +423,22 @@ class Parts(unittest.TestCase):
         self.assertEqual((PART.device_id, PART.flash_words, PART.fsign_pc, PART.fsign_factory),
                          (0xA272, 0x2C000, 0x2BF14, 0xFF7FFF))
         self.assertEqual(PART.fsign_hex, 0x57E28)
+        self.assertEqual((PART.cfg_begin, PART.erase_page_words, PART.row_words), (0x2BF00, 1024, 128))
+        self.assertEqual(PART.dfp, "dsPIC33CK-MC_DFP 1.11.412")
         with self.assertRaises(LookupError):
             parts.parse_pic(PIC.replace("FSIGN", "FOO"), "x")
+        with self.assertRaises(LookupError):
+            parts.parse_pic(PIC.replace('progop="pgm"', 'progop="x"'), "x")
+
+    def test_validate_refuses_values_the_tool_cannot_handle(self):
+        import dataclasses
+        for what, change in (("FSIGN off a double-word", dict(fsign_pc=0x2BF16)),
+                             ("FSIGN outside the config area", dict(fsign_pc=0x2BE00)),
+                             ("config area outside flash", dict(cfg_begin=0x2C000)),
+                             ("flash not whole erase pages", dict(flash_words=0x2C100)),
+                             ("blank Device ID", dict(device_id=0xFFFF))):
+            with self.subTest(what), self.assertRaises(LookupError):
+                parts.validate(dataclasses.replace(PART, **change))
 
     def make_dfp(self, root, ver, pic=True, scripts=True, value="0xa2720000"):
         d = os.path.join(root, "dsPIC33CK-MC_DFP", ver)
@@ -434,9 +502,26 @@ class Parts(unittest.TestCase):
         name = "pymcuprog.deviceinfo.devices.dspic33ck256mc005"
         with mock.patch.dict(sys.modules):
             sys.modules.pop(name, None)
-            self.assertTrue(parts.install_device_info(PART))
+            self.assertIn("built from", parts.install_device_info(PART))
             self.assertEqual(sys.modules[name].DEVICE_INFO["device_id"], 0xA272)
-            self.assertFalse(parts.install_device_info(PART))  # already there
+            self.assertIn("built from", parts.install_device_info(PART))  # second call: the same module
+
+    def test_pymcuprogs_own_device_info_is_used_only_when_it_agrees_with_the_dfp(self):
+        try:
+            import pymcuprog.deviceinfo.eraseflags  # noqa: F401
+        except ImportError:
+            self.skipTest("pymcuprog not installed")
+        import types
+        name = "pymcuprog.deviceinfo.devices.dspic33ck256mc005"
+        own = types.ModuleType(name)
+        own.DEVICE_INFO = {"device_id": 0xA272, "flash_size_words": 0x2C000, "marker": "pymcuprog"}
+        with mock.patch.dict(sys.modules, {name: own}):
+            self.assertIn("pymcuprog's own", parts.install_device_info(PART))
+            self.assertIs(sys.modules[name], own)  # never replaced
+            own.DEVICE_INFO = {"device_id": 0xA273, "flash_size_words": 0x2C000}
+            with self.assertRaisesRegex(LookupError, "differs"):
+                parts.install_device_info(PART)
+            self.assertIs(sys.modules[name], own)
 
 
 if __name__ == "__main__":

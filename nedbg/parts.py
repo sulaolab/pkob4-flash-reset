@@ -23,6 +23,11 @@ MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 # check (flash of a build HEX, verify, FSIGN read-back, reset, boot banner).
 SUPPORTED = {"dspic33ck256mc005": "dsPIC33CK-MC_DFP"}  # EV08P02A, 2026-12-07
 
+# dsPIC33CK flash is programmed in double-words (2 instruction words, one ECC code): a double-word
+# can be written once after an erase, never patched. pymcuprog's flash_write_size_bytes (8 = 2 words
+# x 4 HEX bytes) is that double-word; validate() checks the DFP agrees and FSIGN is aligned to one.
+DOUBLE_WORD_PC = 4  # PC units per double-word
+
 # dsPIC33CK program memory as pymcuprog models it (the same values as pymcuprog's own
 # dspic33ck64mc105.py): 2-word write latches, 4-word reads, the debug executive at 0x800000.
 CK_CONSTANTS = {
@@ -51,6 +56,15 @@ class Part:
     flash_words: int      # program memory incl. the configuration words, in PC units
     fsign_pc: int         # FSIGN address (PC units)
     fsign_factory: int    # FSIGN factory value (24 bit)
+    cfg_begin: int = 0    # configuration-word area (WORMHoleSector) start, PC units; it ends at flash_words
+    erase_page_words: int = 0  # Programming erasepagesize (instruction words)
+    row_words: int = 0    # ProgrammingRowSize progop="pgm" (instruction words)
+
+    @property
+    def dfp(self):
+        """DFP folder name and version, e.g. dsPIC33CK-MC_DFP 1.11.412 (from the .PIC path)."""
+        parts = os.path.normpath(self.pic).split(os.sep)
+        return " ".join(parts[-4:-2]) if len(parts) >= 4 else self.pic
 
     @property
     def fsign_hex(self):
@@ -73,16 +87,46 @@ def _attr(tag, name):
 
 def parse_pic(text, name, pic="", scripts=""):
     """Part from the text of a .PIC (separate from find() so it can be tested without packs)."""
+    prog = re.search(r"<edc:Programming [^>]*>", text)
+    row = re.search(r'<edc:ProgrammingRowSize [^>]*edc:progop="pgm"[^>]*>', text)
     dev = re.search(r"<edc:DeviceIDSector [^>]*>", text)
     worm = re.search(r"<edc:WORMHoleSector [^>]*>", text)
     fsign = re.search(r'<edc:DCRDef [^>]*edc:cname="FSIGN"[^>]*>', text)
-    if not (dev and worm and fsign):
-        raise LookupError(f"{name}: DeviceIDSector / WORMHoleSector / FSIGN not found in {pic or 'the .PIC'}")
+    if not (dev and worm and fsign and prog and row):
+        raise LookupError(f"{name}: Programming / ProgrammingRowSize / DeviceIDSector / WORMHoleSector / FSIGN "
+                          f"not found in {pic or 'the .PIC'}")
+    num = lambda tag, a: int(re.search(r'edc:%s="(\d+)"' % a, tag).group(1))  #heredoc-ok
     return Part(name=name, pic=pic, scripts=scripts,
                 device_id=_attr(dev.group(0), "value") >> 16,
                 flash_words=_attr(worm.group(0), "endaddr"),
                 fsign_pc=_attr(fsign.group(0), "_addr"),
-                fsign_factory=_attr(fsign.group(0), "factorydefault"))
+                fsign_factory=_attr(fsign.group(0), "factorydefault"),
+                cfg_begin=_attr(worm.group(0), "beginaddr"),
+                erase_page_words=num(prog.group(0), "erasepagesize"),
+                row_words=num(row.group(0), "nzsize"))
+
+
+def validate(part):
+    """Refuse (LookupError) a part whose DFP values do not fit what the tool assumes: program memory a
+    whole number of erase pages and of rows, the configuration-word area inside program memory, FSIGN
+    inside it and on a double-word boundary (so the FSIGN double-word is written once, after the erase,
+    as the ECC needs), and pymcuprog's write size = one double-word."""
+    pc_page, pc_row = part.erase_page_words * 2, part.row_words * 2
+    checks = [
+        (part.device_id not in (0, 0xFFFF), f"Device ID 0x{part.device_id:04X}"),
+        (pc_page > 0 and part.flash_words % pc_page == 0,
+         f"program memory 0x{part.flash_words:X} is not a whole number of {part.erase_page_words}-word erase pages"),
+        (pc_row > 0 and pc_page % pc_row == 0, f"erase page {part.erase_page_words} / row {part.row_words} words"),
+        (0 < part.cfg_begin < part.flash_words, f"configuration area at 0x{part.cfg_begin:X}"),
+        (part.cfg_begin <= part.fsign_pc < part.flash_words, f"FSIGN 0x{part.fsign_pc:X} outside the configuration area"),
+        (part.fsign_pc % DOUBLE_WORD_PC == 0, f"FSIGN 0x{part.fsign_pc:X} not on a double-word boundary"),
+        (CK_CONSTANTS["flash_write_size_bytes"] == DOUBLE_WORD_PC * 2, "pymcuprog write size is not a double-word"),
+        (0 <= part.fsign_factory <= 0xFFFFFF, f"FSIGN factory value 0x{part.fsign_factory:X}"),
+    ]
+    bad = [why for ok, why in checks if not ok]
+    if bad:
+        raise LookupError(f"{part.name} ({part.pic}): " + "; ".join(bad))
+    return part
 
 
 def find(device, roots=None):
@@ -106,7 +150,7 @@ def find(device, roots=None):
         raise FileNotFoundError(f"{SUPPORTED[name]} with edc/{name.upper()}.PIC and scripts/{name}/ not found "
                                 f"under {USER_PACKS} or {MPLAB_PACKS} (install the DFP in MPLAB X)")
     with open(best[1], encoding="utf-8", errors="replace") as fh:
-        return parse_pic(fh.read(), name, best[1], best[2])
+        return validate(parse_pic(fh.read(), name, best[1], best[2]))
 
 
 def device_info(part, chiperase_effect):
@@ -119,17 +163,31 @@ def device_info(part, chiperase_effect):
 
 
 def install_device_info(part):
-    """Make `import pymcuprog.deviceinfo.devices.<part>` work. A device module pymcuprog ships itself
-    is left as it is (returns False); otherwise one is built from the DFP values (returns True).
-    site-packages is not written to: the module only lives in sys.modules of this process."""
+    """Make `import pymcuprog.deviceinfo.devices.<part>` work and say where its device info came from.
+
+    A device module pymcuprog itself has (a future pymcuprog that supports the part) is used as it is,
+    never replaced -- but only after its Device ID and program memory size are checked against the
+    DFP (LookupError if they differ). Otherwise one is built from the DFP values. site-packages is not
+    written to: a built module only lives in sys.modules of this process."""
+    import importlib
     import importlib.util
     import sys
     import types
     from pymcuprog.deviceinfo.eraseflags import ChiperaseEffect
     modname = "pymcuprog.deviceinfo.devices." + part.name
-    if modname in sys.modules or importlib.util.find_spec(modname) is not None:
-        return False
+    mod = sys.modules.get(modname)
+    if mod is not None and getattr(mod, "NEDBG_BUILT", False):
+        return f"built from {part.pic} ({part.dfp})"
+    if mod is not None or importlib.util.find_spec(modname) is not None:
+        info = (mod or importlib.import_module(modname)).DEVICE_INFO
+        got = (info.get("device_id"), info.get("flash_size_words"))
+        if got != (part.device_id, part.flash_words):
+            raise LookupError(f"pymcuprog's own device info for {part.name} (Device ID {got[0]!r}, flash "
+                              f"{got[1]!r} words) differs from {part.dfp} (0x{part.device_id:04X}, "
+                              f"0x{part.flash_words:X}): refused")
+        return f"pymcuprog's own {modname} (checked against {part.dfp})"
     mod = types.ModuleType(modname, f"pymcuprog device info for {part.name}, built by nedbg from {part.pic}")
     mod.DEVICE_INFO = device_info(part, ChiperaseEffect)
+    mod.NEDBG_BUILT = True
     sys.modules[modname] = mod
-    return True
+    return f"built from {part.pic} ({part.dfp})"
