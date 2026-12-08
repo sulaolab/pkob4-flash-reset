@@ -171,7 +171,7 @@ programming scripts. No Java and no MPLAB X tool process.
   refused by name with exit 1. They are not silently ignored.
 - Supported parts: **dsPIC33CK256MC005** (EV08P02A) and **dsPIC33AK512MPS506** (EV17P63A, see "dsPIC33AK512MPS506"
   below). A part is added after the same bench check (flash a build HEX, verify, read-back, reset, boot banner);
-  the dsPIC33AK512MPS506's has not been run yet (see below). No other dsPIC33AK Curiosity Nano is supported.
+  the dsPIC33AK512MPS506's was run on 2026-12-08 (see below). No other dsPIC33AK Curiosity Nano is supported.
 - What the wrapper adds to pymcuprog:
   - the part's device info, built at run time from the installed `dsPIC33CK-MC_DFP` (`edc/<PART>.PIC`:
     Device ID, program memory size, FSIGN). It lives only in the process; site-packages is not written.
@@ -241,7 +241,23 @@ programming scripts. No Java and no MPLAB X tool process.
     debug lock) can make the chip impossible to program again or to restore from a backup with this tool, or
     at all. The intended target is the ordinary development Curiosity Nano with no protection set; Secure
     Boot and permanent protection are out of scope. Check the configuration words of a HEX before flashing it.
-  - bench check: **not run yet** (the board was not connected when this was written).
+  - bench check on EV17P63A (nEDBG MC020129402AUR000835, Device ID 0xA779), 2026-12-08, with a build HEX of
+    the nano repo (CLASSIC production, its configuration words FICD / FICDBKUP 0xFFFFFFDF, FBOOT / FBOOTBKUP
+    0xFFFFFFFF):
+    - every run first read the configuration words (0.4-0.5 s) and found FBOOT / FBOOTBKUP erased (Single Boot);
+    - the build HEX was flashed twice in a row with `--backup-before` and `--reset-after-flash`: backup 29 s,
+      write 18 s, verify 11 s, 60 s in total each; the configuration read-back gave the four words as written
+      and every other word blank;
+    - the first backup (the firmware that was on the board) was then restored twice in a row: write 18 s +
+      verify 29 s, 78 s in total each, every configuration word read back as written;
+    - each backup was 532480 bytes, exactly 0x7F3000-0x7F4FFF and 0x800000-0x87FFFF, and read back from the
+      file before the erase. After the restore, the chip read back byte for byte equal to the first backup,
+      the configuration words included;
+    - every flash and a separate `reset_nedbg` showed the boot banner (Build ID) on the console, and the
+      serial-monitor on the CDC port stayed connected throughout;
+    - java_watch reported NO JAVA for every run; no step reached its watchdog limit.
+    The firmware that was on the board was the same build as the HEX, so the restore is shown by the byte
+    compare, not by the banner. The audio was not checked.
 - `flash_nedbg` runs: Device ID check (another part: exit 3, nothing erased), then optional backup, bulk
   erase, write, verify, FSIGN read-back, and optional reset. If an error occurs once the session has started,
   the target gets a reset pulse. If that pulse fails too, the exit code is 6.

@@ -31,13 +31,13 @@ MPLAB_PACKS = r"C:\Program Files\Microchip\MPLABX\v*\packs\Microchip"
 # Parts checked on a board, lower case -> DFP family folder. Add a part only after the same bench
 # check (flash of a build HEX, verify, FSIGN read-back, reset, boot banner).
 SUPPORTED = {"dspic33ck256mc005": "dsPIC33CK-MC_DFP",     # EV08P02A, 2026-12-07
-             "dspic33ak512mps506": "dsPIC33AK-MP_DFP"}   # EV17P63A: bench check not run yet (README)
+             "dspic33ak512mps506": "dsPIC33AK-MP_DFP"}   # EV17P63A, 2026-12-08
 # Family of each part (how the .PIC is read, how the HEX is checked, what flash does after the verify);
 # a part not named here is a dsPIC33CK.
 FAMILY = {"dspic33ak512mps506": "ak"}
 
-# The DFP values each part was checked with (dsPIC33CK-MC_DFP 1.11.412: on the bench; dsPIC33AK-MP_DFP
-# 1.7.283: read from the DFP, bench check not run yet): the DFP a later run reads must still give exactly
+# The DFP values each part was checked with on the bench (dsPIC33CK-MC_DFP 1.11.412, dsPIC33AK-MP_DFP
+# 1.7.283): the DFP a later run reads must still give exactly
 # these values, or the part is refused (exit 3) until it is checked again.
 VERIFIED = {
     "dspic33ck256mc005": dict(device_id=0xA272, flash_words=0x2C000, cfg_begin=0x2BF00,
