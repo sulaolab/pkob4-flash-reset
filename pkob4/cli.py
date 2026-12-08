@@ -222,7 +222,21 @@ def flash_main(argv):
         print(f"[flash] {a.hex} contains no data: nothing to program (the target was not touched)", flush=True)
         return FAILED
 
+    # Shared by every --retry attempt (review P1-1): the --backup-before file is read once, before the
+    # command's first erase, and never overwritten by a later attempt (that would save a flash the earlier
+    # attempt erased); and a later attempt that fails before its own erase still says the flash was changed.
+    run = {"backup": None, "touched": False, "said": False}
+
     def body():
+        run["said"] = False
+        try:
+            return attempt()
+        except BaseException:
+            if run["touched"] and not run["said"]:  # stopped before the state line (open, identify, refusal)
+                print(f"[flash] {ops.flash_state_text(None, run['backup'], True)}", flush=True)
+            raise
+
+    def attempt():
         nonlocal h
         with ops.open_tool(a.serial) as pk:
             t = ops.make_target(pk, family, release=a.reset_after_flash)
@@ -241,17 +255,25 @@ def flash_main(argv):
                     t.release = True  # nothing was erased or written: let the image that was running run again
                     raise
                 print(f"[flash] target {t.name} (Device Id 0x{t.devid:04X}, Vdd {t.vdd} mV; {how})", flush=True)
-                backup = None
                 try:
-                    if a.backup_before:
-                        print(f"[flash] backup {t.backup(a.backup_before)} B -> {a.backup_before}", flush=True)
-                        backup = a.backup_before
+                    if a.backup_before and run["backup"] is None:
+                        if run["touched"]:  # cannot happen (the first backup precedes the first erase); be safe
+                            print("[flash] backup skipped: an earlier attempt already changed the flash", flush=True)
+                        else:
+                            print(f"[flash] backup {t.backup(a.backup_before)} B -> {a.backup_before}", flush=True)
+                            run["backup"] = a.backup_before
+                    elif run["backup"]:
+                        print(f"[flash] backup kept from the first attempt: {run['backup']} (not read again)",
+                              flush=True)
                     t.program(h, full=not a.fast, log=lambda s: print(f"[flash] {s}", flush=True))
                 except BaseException:
                     # Say what the flash holds now before the error is reported: after an erase the old
                     # image is gone, and a plain "failed" would read as "nothing happened". No automatic
                     # restore (owner decision 2026-12-08): the user flashes again or flashes the backup.
-                    print(f"[flash] {ops.flash_state_text(t, backup)}", flush=True)
+                    print(f"[flash] {ops.flash_state_text(t, run['backup'], run['touched'])}", flush=True)
+                    run["said"] = True
+                    if t.flash_state != "untouched":
+                        run["touched"] = True
                     raise
             if t.leave_error:  # programmed and verified, but the target is not running
                 print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)

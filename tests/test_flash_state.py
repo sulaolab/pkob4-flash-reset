@@ -7,6 +7,7 @@ and flash_main prints ops.flash_state_text() before the error whenever backup or
 run:  python -m unittest discover -s tests -v
 """
 import contextlib
+import hashlib
 import io
 import os
 import sys
@@ -26,15 +27,17 @@ from pkob4.gen4 import Gen4Error  # noqa: E402
 
 
 class FailingAk(ak.FakeChip):
-    """The AK fake, failing the first time one script / transfer named `at` runs."""
+    """The AK fake, failing the first time one script / transfer named `at` runs. `at` may be a list: each
+    name fails once, in that order. always=True: `at` (a single name) fails every time."""
 
-    def __init__(self, at, **kw):
+    def __init__(self, at, always=False, **kw):
         super().__init__(**kw)
-        self.at = at
+        self.at, self.always = (list(at) if isinstance(at, (list, tuple)) else [at]), always
 
     def _maybe(self, what):
-        if what == self.at:
-            self.at = None
+        if self.at and what == self.at[0]:
+            if not self.always:
+                self.at.pop(0)
             raise Gen4Error(f"fake: {what} failed")
 
     def script(self, what, scr, params=b"", kind=0, data_len=0):
@@ -44,6 +47,10 @@ class FailingAk(ak.FakeChip):
     def download(self, what, scr, params, data):
         self._maybe(what)
         return super().download(what, scr, params, data)
+
+    def upload(self, what, scr, params, n):
+        self._maybe(what)
+        return super().upload(what, scr, params, n)
 
 
 class SilentWriteAk(ak.FakeChip):
@@ -101,7 +108,29 @@ class AkFlashState(unittest.TestCase):
         t = self.state_after(chip, full=False)
         self.assertEqual(t.flash_state, "untouched")
         self.assertNotIn("EraseProgmemRange", [c[0] for c in chip.calls])
-        self.assertEqual(ops.flash_state_text(t, backup="b.hex"), "flash: not changed (nothing was erased or written)")
+        self.assertEqual(ops.flash_state_text(t, backup="b.hex"),
+                         "flash: not changed by this attempt (nothing was erased or written)")
+
+    def test_fast_config_only_hex_erases_nothing_and_stays_untouched(self):  # review P2-1 (b)
+        chip = ak.FakeChip()
+        chip.mem[0x7F3010] = b"\xDF\x7F\xFF\xFF" + b"\xFF" * 12  # the config word already matches
+        h = IntelHex()
+        h.puts(0x7F3010, b"\xDF\x7F\xFF\xFF")
+        with ops.Target(chip) as t, mock.patch.object(ops.Target, "verify", side_effect=Gen4Error("fake: read failed")):
+            with self.assertRaises(Gen4Error):
+                t.program(h, full=False, log=lambda *_: None)
+        self.assertEqual(t.flash_state, "untouched")
+        names = [c[0] for c in chip.calls]
+        self.assertNotIn("EraseProgmemRange", names)
+        self.assertNotIn("WriteProgmem", names)
+        self.assertNotIn("WriteProgmemWords", names)
+        self.assertIn("not changed by this attempt", ops.flash_state_text(t))
+
+    def test_erased_wording_claims_no_more_than_was_seen(self):  # review P2-1 (a)
+        text = ops.flash_state_text(self.state_after(FailingAk("WriteProgmem")))
+        self.assertIn("cannot be relied on", text)
+        self.assertNotIn("will not run", text)
+        self.assertNotIn("is gone", text)
 
     def test_fast_write_failure_names_the_pages_and_the_backup(self):
         chip = FailingAk("WriteProgmem")
@@ -142,6 +171,24 @@ class CkFlashState(unittest.TestCase):
         self.assertEqual(t.flash_state, "erased")
         self.assertNotIn(0x1000, chip.mem)  # the old image really is gone
 
+    def test_fast_config_only_hex_erases_nothing_and_stays_untouched(self):  # review P2-1 (b), CK
+        chip = test_ck.FakeCk()
+        self.state_after(chip)  # the chip's config now matches the image
+        full = test_ck.image()
+        h = IntelHex()
+        for x in full.addresses():
+            if x >= 0xAF800 * 2:  # the config page only: no program page
+                h[x] = full[x]
+        chip.calls.clear()
+        with ops.make_target(chip, packs.CK) as t, \
+                mock.patch.object(type(t), "verify", side_effect=Gen4Error("fake: read failed")):
+            with self.assertRaises(Gen4Error):
+                t.program(h, full=False, log=lambda *_: None)
+        self.assertEqual(t.flash_state, "untouched")
+        names = [c[0] for c in chip.calls]
+        self.assertNotIn("EraseProgmemRange", names)
+        self.assertNotIn("EraseChip", names)
+
     def test_fsign_lost_after_a_good_verify_is_verified(self):
         chip = test_ck.FakeCk()
         real = chip.download
@@ -153,6 +200,7 @@ class CkFlashState(unittest.TestCase):
         t = self.state_after(chip)
         self.assertEqual(t.flash_state, "verified")
         self.assertIn("FSIGN", ops.flash_state_text(t))
+        self.assertIn("will not boot", ops.flash_state_text(t))  # this one is known: kept as it was
 
 
 class FlashCliReportsTheState(unittest.TestCase):
@@ -179,19 +227,97 @@ class FlashCliReportsTheState(unittest.TestCase):
         state = out.index("[flash] flash: ERASED and NOT (fully) written")
         self.assertLess(state, out.index("[flash] failed: Gen4Error: fake: WriteProgmemWords failed"))
 
-    def test_backup_file_is_named_once_it_was_written(self):
+    def run_with_backup(self, chip, retry=0):
+        """flash --backup-before with a fake Target.backup that saves what the chip's flash holds at the
+        call. Returns rc, output, the backup path, one entry per backup read, and the file's SHA-256."""
         backup = os.path.join(self.dir, "before.hex")
-        with mock.patch.object(ops.Target, "backup", return_value=16):
-            rc, out = self.run_flash(FailingAk("WriteProgmem"), ["--backup-before", backup])
+        calls = []
+
+        def fake_backup(t, path):
+            data = repr(sorted(t.pk.mem.items())).encode()
+            calls.append(data)
+            with open(path, "wb") as f:
+                f.write(data)
+            return len(data)
+        with mock.patch.object(ops.Target, "backup", fake_backup):
+            rc, out = self.run_flash(chip, ["--backup-before", backup, "--retry", str(retry)])
+        with open(backup, "rb") as f:
+            sha = hashlib.sha256(f.read()).hexdigest()
+        return rc, out, backup, calls, sha
+
+    @staticmethod
+    def sha_of(chip):
+        return hashlib.sha256(repr(sorted(chip.mem.items())).encode()).hexdigest()
+
+    def test_backup_file_is_named_once_it_was_written(self):  # retry 0: backup, then the write fails
+        chip = FailingAk("WriteProgmem")
+        before = self.sha_of(chip)
+        rc, out, backup, calls, sha = self.run_with_backup(chip)
         self.assertEqual(rc, 3)
-        self.assertIn("flash that to go back", out)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sha, before)
         self.assertIn(backup, out.split("[flash] flash: ERASED")[1])
+        self.assertIn("manual, not checked by this tool", out)
+
+    def test_retry_keeps_the_first_backup_when_every_attempt_fails(self):  # review P1-1
+        chip = FailingAk("WriteProgmem", always=True)
+        chip.mem[0x800100] = b"\xAA" * 16  # the old image: the erase removes it, the backup must keep it
+        before = self.sha_of(chip)
+        rc, out, backup, calls, sha = self.run_with_backup(chip, retry=1)
+        self.assertEqual(rc, 3)
+        self.assertEqual(len(calls), 1)  # attempt 2 did not read the erased flash over the backup
+        self.assertEqual(sha, before)
+        self.assertNotEqual(self.sha_of(chip), before)  # (the chip really was changed)
+        self.assertIn(f"[flash] backup kept from the first attempt: {backup} (not read again)", out)
+        second = out.split("[flash] attempt 2:")[1]
+        self.assertIn("[flash] flash: ERASED and NOT (fully) written", second)
+        self.assertIn(backup, second.split("[flash] flash: ERASED")[1])
+
+    def test_retry_keeps_the_first_backup_when_attempt_2_succeeds(self):
+        chip = FailingAk("WriteProgmem")
+        before = self.sha_of(chip)
+        rc, out, backup, calls, sha = self.run_with_backup(chip, retry=1)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(sha, before)
+        self.assertIn("[flash] backup kept from the first attempt", out)
 
     def test_failed_backup_says_nothing_changed(self):
+        chip = ak.FakeChip()
         with mock.patch.object(ops.Target, "backup", side_effect=Gen4Error("fake: read failed")):
-            rc, out = self.run_flash(ak.FakeChip(), ["--backup-before", os.path.join(self.dir, "b.hex")])
+            rc, out = self.run_flash(chip, ["--backup-before", os.path.join(self.dir, "b.hex")])
         self.assertEqual(rc, 3)
-        self.assertIn("[flash] flash: not changed (nothing was erased or written)", out)
+        self.assertIn("[flash] flash: not changed by this attempt (nothing was erased or written)", out)
+        self.assertNotIn("EraseChip", [c[0] for c in chip.calls])  # no erase after a failed backup
+        self.assertNotIn("b.hex", out.split("[flash] flash:")[1])   # an unfinished backup is not offered
+
+    def test_later_attempt_failing_before_its_erase_still_says_the_flash_was_changed(self):  # review P1-1
+        chip = FailingAk(["WriteProgmem", "GetDeviceID"])  # attempt 1: after the erase; attempt 2: identify
+        rc, out = self.run_flash(chip, ["--retry", "1"])
+        self.assertEqual(rc, 3)
+        second = out.split("[flash] attempt 2:")[1]
+        self.assertIn("not changed by this attempt", second)
+        self.assertIn("an earlier attempt of this command erased or wrote it", second)
+        self.assertIn("Flash again", second)
+        self.assertLess(second.index("[flash] flash:"), second.index("[flash] failed:"))
+
+    def test_later_fast_attempt_refused_in_program_still_says_the_flash_was_changed(self):
+        # attempt 1 (--fast) erases its page and fails the write; attempt 2 fails in program()'s config read,
+        # before its own erase: its own state is "untouched", the line must still name attempt 1's change.
+        chip = FailingAk(["WriteProgmem", "ReadProgmem"])
+        chip.mem[0x7F3010] = b"\xDF\x7F\xFF\xFF" + b"\xFF" * 12
+        rc, out = self.run_flash(chip, ["--fast", "--retry", "1"])
+        self.assertEqual(rc, 3)
+        second = out.split("[flash] attempt 2:")[1]
+        self.assertIn("[flash] target", second)  # (it got as far as program())
+        self.assertIn("not changed by this attempt (nothing was erased or written), but an earlier attempt", second)
+
+    def test_untouched_attempts_never_mention_an_earlier_change(self):
+        chip = FailingAk(["GetDeviceID", "GetDeviceID"])
+        rc, out = self.run_flash(chip, ["--retry", "1"])
+        self.assertEqual(rc, 3)
+        self.assertNotIn("earlier attempt", out)
+        self.assertNotIn("[flash] flash:", out)  # stopped before the flash was even considered
 
     def test_a_good_flash_prints_no_state_line(self):
         rc, out = self.run_flash(ak.FakeChip())
