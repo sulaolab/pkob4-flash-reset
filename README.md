@@ -342,6 +342,8 @@ programming scripts. No Java and no MPLAB X tool process.
   - `ERASED and rewritten but NOT verified`: the previous contents cannot be relied on and the new image failed
     verify.
   - CK only: `written and verified, but FSIGN did not read back as the factory value -- the chip will not boot`.
+    A `--fast` run that wrote nothing stays `not changed`; the error itself still says FSIGN is wrong and the
+    chip will not boot.
 
   For a `--fast` run the line says "the pages the HEX touches" instead of "the chip's flash". Unless the state is
   a clean `not changed`, it says to flash again, and, if the `--backup-before` file was written, names it: it holds
@@ -352,9 +354,14 @@ programming scripts. No Java and no MPLAB X tool process.
     attempt says `backup kept from the first attempt: OUT.hex (not read again)`, so the file is never
     overwritten with a flash that an earlier attempt erased. A backup that failed is not offered as a backup,
     and nothing is erased after it.
-  - When an earlier attempt erased or wrote the flash, a later attempt that fails before its own erase (even
-    while opening or identifying the chip) says `not changed by this attempt, but an earlier attempt of this
-    command erased or wrote it`.
+  - When an earlier attempt started an erase or write -- even one that then passed verify and failed only
+    afterwards, in the USB cleanup -- a later attempt that fails before its own erase (even while opening or
+    identifying the chip) says `not changed by this attempt, but an earlier attempt of this command may have
+    erased or written it`. A `--fast` run with no program page never counts as a change.
+- An attempt that fails **after** a good program() (USB cleanup, target release) says
+  `flash: new image written and verified. The error came after programming ...: whether the target runs is not
+  known` (or `not changed by this attempt (nothing needed erasing or writing; the HEX verified)` for a `--fast`
+  run with no program page).
   - Exit codes and the default (`--retry` 0 for `flash`) are unchanged.
 - Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
   (reset + vector + code sectors, or one configuration sector). A HEX with an address outside it (address 0,

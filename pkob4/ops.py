@@ -32,6 +32,7 @@ class Target:
         self.leave_error = None   # set if leaving ICSP / releasing MCLR failed (see leave())
         self.flash_state = "untouched"  # how far program() got; see FLASH_STATE / flash_state_text()
         self.flash_full = True          # program()'s full= (chip erase vs the HEX's pages only)
+        self.flash_changed = False      # program() started an erase / write (stays True whatever follows)
 
     def __enter__(self):
         self.fw = self.pk.fw_info()
@@ -201,6 +202,7 @@ class Target:
         # nothing: it stays "untouched" (review P2-1).
         touch = full or bool(pages)
         if touch:
+            self.flash_changed = True
             self.flash_state = "erasing"  # from the first erase script on, the old image may be gone
         if full:
             # MDB's Program, production and debug alike (captured on dsPIC33AK512, 2026-12-06): EraseChip, a
@@ -288,12 +290,25 @@ def flash_state_text(t, backup=None, earlier=False):
     if state == "untouched":
         if not earlier:
             return text
-        text += ", but an earlier attempt of this command erased or wrote it: the previous contents cannot be relied on"
+        text += (", but an earlier attempt of this command may have erased or written it: the previous contents "
+                 "cannot be relied on")
     text += ". Flash again (this tool, drag-and-drop or MPLAB X)"
     if backup:
         text += (f"; {backup} holds the flash as read before this command's first erase -- flashing it should "
                  "bring that image back (manual, not checked by this tool)")
     return text
+
+
+def flash_after_program_text(t, earlier=False):
+    """The state line when an attempt failed AFTER program() returned (USB cleanup, the release): the
+    flash is as program() left it (review P2-2); whether the target runs is not known."""
+    if getattr(t, "flash_changed", False):
+        text = "flash: new image written and verified"
+    else:  # --fast with no program page: nothing needed erasing or writing
+        text = "flash: not changed by this attempt (nothing needed erasing or writing; the HEX verified)"
+        if earlier:
+            text += ", but an earlier attempt of this command may have erased or written it"
+    return text + ". The error came after programming (USB cleanup / target release): whether the target runs is not known"
 
 
 def _merge(ranges):

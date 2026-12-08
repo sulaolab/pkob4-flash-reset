@@ -22,7 +22,7 @@ from intelhex import IntelHex  # noqa: E402
 
 import test_ck  # noqa: E402
 import test_fbtseq as ak  # noqa: E402
-from pkob4 import cli, ops, packs  # noqa: E402
+from pkob4 import cli, ops, ops_ck, packs  # noqa: E402
 from pkob4.gen4 import Gen4Error  # noqa: E402
 
 
@@ -189,6 +189,60 @@ class CkFlashState(unittest.TestCase):
         self.assertNotIn("EraseProgmemRange", names)
         self.assertNotIn("EraseChip", names)
 
+    @staticmethod
+    def config_only(full):
+        h = IntelHex()
+        for x in full.addresses():
+            if x >= 0xAF800 * 2:  # the config page only: no program page
+                h[x] = full[x]
+        return h
+
+    def test_fast_config_only_with_a_bad_final_fsign_stays_untouched(self):  # review P2-3
+        chip = test_ck.FakeCk()
+        self.state_after(chip)
+        chip.calls.clear()
+        real = ops_ck.CkTarget.read_words
+        seen = {"verify": False}
+
+        def verify(t, h):
+            seen["verify"] = True
+            return []
+
+        def read_words(t, pc, n):  # FSIGN fine before the erase, wrong in the final read-back
+            got = real(t, pc, n)
+            return [0x000000] if seen["verify"] and pc == test_ck.FSIGN and n == 1 else got
+        with mock.patch.object(ops_ck.CkTarget, "verify", verify), \
+                mock.patch.object(ops_ck.CkTarget, "read_words", read_words), \
+                ops.make_target(chip, packs.CK) as t:
+            with self.assertRaises(Gen4Error) as cm:
+                t.program(self.config_only(test_ck.image()), full=False, log=lambda *_: None)
+        self.assertIn("will not boot", str(cm.exception))  # the diagnosis is kept, in the error
+        self.assertEqual(t.flash_state, "untouched")
+        self.assertFalse(t.flash_changed)
+        names = [c[0] for c in chip.calls]
+        self.assertNotIn("EraseProgmemRange", names)
+        self.assertNotIn("EraseChip", names)
+        text = ops.flash_state_text(t)
+        self.assertIn("not changed by this attempt", text)
+        self.assertNotIn("new image written", text)
+        # The same through `flash --fast`: exit 3, the FSIGN error, no written-image line.
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        path = os.path.join(d, "cfg.hex")
+        self.config_only(test_ck.image()).write_hex_file(path)
+        seen["verify"] = False
+        out = io.StringIO()
+        with mock.patch.object(ops_ck.CkTarget, "verify", verify), \
+                mock.patch.object(ops_ck.CkTarget, "read_words", read_words), \
+                mock.patch.object(ops, "open_tool", return_value=contextlib.nullcontext(chip)), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.flash_main(["--serial", "S", "--hex", path, "--fast", "--device", "dsPIC33CK1024MP710"])
+        out = out.getvalue()
+        self.assertEqual(rc, 3)
+        self.assertIn("[flash] flash: not changed by this attempt (nothing was erased or written)", out)
+        self.assertIn("the chip will not boot", out.split("[flash] failed:")[1])
+        self.assertNotIn("new image written", out)
+
     def test_fsign_lost_after_a_good_verify_is_verified(self):
         chip = test_ck.FakeCk()
         real = chip.download
@@ -297,7 +351,7 @@ class FlashCliReportsTheState(unittest.TestCase):
         self.assertEqual(rc, 3)
         second = out.split("[flash] attempt 2:")[1]
         self.assertIn("not changed by this attempt", second)
-        self.assertIn("an earlier attempt of this command erased or wrote it", second)
+        self.assertIn("an earlier attempt of this command may have erased or written it", second)
         self.assertIn("Flash again", second)
         self.assertLess(second.index("[flash] flash:"), second.index("[flash] failed:"))
 
@@ -311,6 +365,55 @@ class FlashCliReportsTheState(unittest.TestCase):
         second = out.split("[flash] attempt 2:")[1]
         self.assertIn("[flash] target", second)  # (it got as far as program())
         self.assertIn("not changed by this attempt (nothing was erased or written), but an earlier attempt", second)
+
+    def run_flash_cleanup_fails(self, chip, extra=(), then=None):
+        """flash where the first PKOB4 close (USB cleanup) after a good attempt raises; `then`: the names
+        the chip fails afterwards (FailingAk.at), e.g. to make attempt 2 fail before its erase."""
+        class Tool:
+            n = 0
+
+            def __enter__(self):
+                return chip
+
+            def __exit__(self, et, ev, tb):
+                Tool.n += 1
+                if et is None and Tool.n == 1:
+                    if then:
+                        chip.at = list(then)
+                    raise Gen4Error("fake: release_interface failed")
+        out = io.StringIO()
+        with mock.patch.object(ops, "open_tool", side_effect=lambda *_: Tool()), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = cli.flash_main(["--serial", "S", "--hex", self.hex, *extra])
+        return rc, out.getvalue()
+
+    def test_cleanup_failure_after_a_good_flash_says_it_is_verified(self):  # review P2-2
+        rc, out = self.run_flash_cleanup_fails(FailingAk([]))
+        self.assertEqual(rc, 3)
+        line = out.index("[flash] flash: new image written and verified. The error came after programming")
+        self.assertLess(line, out.index("[flash] failed: Gen4Error: fake: release_interface failed"))
+        self.assertIn("whether the target runs is not known", out)
+
+    def test_retry_after_a_cleanup_failure_says_the_flash_was_changed(self):  # review P2-2
+        rc, out = self.run_flash_cleanup_fails(FailingAk([]), ["--retry", "1"], then=["GetDeviceID"])
+        self.assertEqual(rc, 3)
+        second = out.split("[flash] attempt 2:")[1]
+        self.assertIn("not changed by this attempt (nothing was erased or written), but an earlier attempt of this "
+                      "command may have erased or written it", second)
+
+    def test_fast_config_only_good_then_cleanup_failure_counts_as_no_change(self):
+        chip = FailingAk([])
+        chip.mem[0x7F3010] = b"\xDF\x7F\xFF\xFF" + b"\xFF" * 12  # the config word already matches
+        h = IntelHex()
+        h.puts(0x7F3010, b"\xDF\x7F\xFF\xFF")
+        h.write_hex_file(self.hex)
+        rc, out = self.run_flash_cleanup_fails(chip, ["--fast", "--retry", "1"], then=["GetDeviceID"])
+        self.assertEqual(rc, 3)
+        first, second = out.split("[flash] attempt 2:")
+        self.assertIn("not changed by this attempt (nothing needed erasing or writing; the HEX verified)", first)
+        self.assertNotIn("written and verified", first)
+        self.assertNotIn("earlier attempt", second)
+        self.assertNotIn("[flash] flash:", second)
 
     def test_untouched_attempts_never_mention_an_earlier_change(self):
         chip = FailingAk(["GetDeviceID", "GetDeviceID"])

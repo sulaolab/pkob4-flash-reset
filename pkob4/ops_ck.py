@@ -223,6 +223,7 @@ class CkTarget(ops.Target):
         self.flash_full = full
         touch = full or bool(pages)  # --fast with no program page: nothing is erased or written (review P2-1)
         if touch:
+            self.flash_changed = True
             self.flash_state = "erasing"  # from the first erase script on, the old image may be gone
         if full:
             self.pk.script("EraseChip", self.scr["EraseChip"], struct.pack("<I", 0))
@@ -271,7 +272,8 @@ class CkTarget(ops.Target):
         if bad:
             pc, w, g = bad[0]
             raise Gen4Error(f"verify failed: {len(bad)} instructions differ, first PC 0x{pc:06X} hex {w:06X} target {g:06X}")
-        self.flash_state = "verified"
+        if touch:  # (review P2-3) nothing written: a bad FSIGN read-back is reported by the error alone
+            self.flash_state = "verified"
         if sign != FSIGN_FACTORY:
             raise Gen4Error(f"FSIGN (PC 0x{fsign:06X}) is {sign:06X}, not {FSIGN_FACTORY:06X}: the chip will not boot")
         self.flash_state = "good"
