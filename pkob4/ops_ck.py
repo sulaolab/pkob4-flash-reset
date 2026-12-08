@@ -211,7 +211,6 @@ class CkTarget(ops.Target):
         t = time.perf_counter()
         if full:
             pages = sorted({pc & ~(PAGE - 1) for pc in (*prog, *conf)} | {cfg_page})
-            self.pk.script("EraseChip", self.scr["EraseChip"], struct.pack("<I", 0))
         else:
             pages = sorted({pc & ~(PAGE - 1) for pc in prog})
             if cfg_page in pages:
@@ -221,6 +220,14 @@ class CkTarget(ops.Target):
             diff = [pc for pc, w in conf.items() if have[(pc - clo) // 2] != w]
             if diff:
                 raise Gen4Error(f"config differs at PC 0x{diff[0]:06X} ({len(diff)} words): use full erase")
+        self.flash_full = full
+        touch = full or bool(pages)  # --fast with no program page: nothing is erased or written (review P2-1)
+        if touch:
+            self.flash_changed = True
+            self.flash_state = "erasing"  # from the first erase script on, the old image may be gone
+        if full:
+            self.pk.script("EraseChip", self.scr["EraseChip"], struct.pack("<I", 0))
+        else:
             for lo, span in _page_runs(pages):
                 self.pk.script("EraseProgmemRange", self.scr["EraseProgmemRange"],
                                struct.pack("<II", lo, span // PAGE * PAGE_B))
@@ -229,6 +236,8 @@ class CkTarget(ops.Target):
             nb = [p + 2 * i for i, w in enumerate(ws) if w != BLANK and not (p + 2 * i == fsign and w == FSIGN_FACTORY)]
             if nb:
                 raise Gen4Error(f"erase check failed at PC 0x{nb[0]:06X} ({len(nb)} words)")
+        if touch:
+            self.flash_state = "erased"
         if full and self.read_words(fsign, 1)[0] != FSIGN_FACTORY:
             raise Gen4Error(f"EraseChip did not restore FSIGN (PC 0x{fsign:06X}): the chip is erased and will not "
                             "boot until FSIGN is 0xFF7FFF")
@@ -251,6 +260,8 @@ class CkTarget(ops.Target):
                 self.pk.download("WriteProgmem", self.scr["WriteProgmem"], struct.pack("<II", p + 2 * i, len(data)), data)
                 nbytes += len(data)
                 i = j
+        if touch:
+            self.flash_state = "written"
         log(f"write {len(prog)} instructions + {len(conf) if full else 0} config words ({nbytes} packed B) "
             f"{time.perf_counter() - t:.1f}s")
         t = time.perf_counter()
@@ -261,8 +272,11 @@ class CkTarget(ops.Target):
         if bad:
             pc, w, g = bad[0]
             raise Gen4Error(f"verify failed: {len(bad)} instructions differ, first PC 0x{pc:06X} hex {w:06X} target {g:06X}")
+        if touch:  # (review P2-3) nothing written: a bad FSIGN read-back is reported by the error alone
+            self.flash_state = "verified"
         if sign != FSIGN_FACTORY:
             raise Gen4Error(f"FSIGN (PC 0x{fsign:06X}) is {sign:06X}, not {FSIGN_FACTORY:06X}: the chip will not boot")
+        self.flash_state = "good"
 
 
 def _word_runs(pcs):

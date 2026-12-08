@@ -30,6 +30,9 @@ class Target:
         self.device = None
         self.in_tmod = False
         self.leave_error = None   # set if leaving ICSP / releasing MCLR failed (see leave())
+        self.flash_state = "untouched"  # how far program() got; see FLASH_STATE / flash_state_text()
+        self.flash_full = True          # program()'s full= (chip erase vs the HEX's pages only)
+        self.flash_changed = False      # program() started an erase / write (stays True whatever follows)
 
     def __enter__(self):
         self.fw = self.pk.fw_info()
@@ -189,7 +192,18 @@ class Target:
             for q in range(s & ~(QW - 1), e, QW):
                 cfg_quads[q] = bytes(h.tobinarray(start=q, end=q + QW - 1))
         pages = sorted({p for s, e in prog_segs for p in range(s & ~(PAGE - 1), e, PAGE)})
+        if not full:
+            diff = [q for q, d in cfg_quads.items() if self.read(q, QW) != d]
+            if diff:
+                raise Gen4Error(f"config differs at 0x{diff[0]:06X} ({len(diff)} quad-words): use full erase")
         t = time.perf_counter()
+        self.flash_full = full
+        # A --fast run whose HEX has no program page (config words only, already matching) erases and writes
+        # nothing: it stays "untouched" (review P2-1).
+        touch = full or bool(pages)
+        if touch:
+            self.flash_changed = True
+            self.flash_state = "erasing"  # from the first erase script on, the old image may be gone
         if full:
             # MDB's Program, production and debug alike (captured on dsPIC33AK512, 2026-12-06): EraseChip, a
             # reset (leave + re-enter ICSP), EraseChip again, then each FBTSEQ word on its own with a reset
@@ -205,15 +219,14 @@ class Target:
                 self.pk.script("EraseProgmemRange", self.scr["EraseProgmemRange"], struct.pack("<II", p, PAGE))
             check = [(lo, hi) for lo, hi in config] + [(p, p + PAGE) for p in pages]
         else:
-            diff = [q for q, d in cfg_quads.items() if self.read(q, QW) != d]
-            if diff:
-                raise Gen4Error(f"config differs at 0x{diff[0]:06X} ({len(diff)} quad-words): use full erase")
             for p in _runs(pages):
                 self.pk.script("EraseProgmemRange", self.scr["EraseProgmemRange"], struct.pack("<II", p[0], p[1] - p[0]))
             check = [(p, p + PAGE) for p in pages]
         for lo, hi in check:
             if self.read(lo, hi - lo) != b"\xFF" * (hi - lo):
                 raise Gen4Error(f"erase check failed at 0x{lo:06X}")
+        if touch:
+            self.flash_state = "erased"
         log(f"erase {'chip' if full else f'{len(pages)} pages'} {time.perf_counter() - t:.1f}s")
         t = time.perf_counter()
         seq = [q for q in FBTSEQ if q in cfg_quads] if full else []
@@ -233,6 +246,8 @@ class Target:
                 if q in seq:
                     continue
                 self.pk.download("WriteProgmemWords", self.scr["WriteProgmemWords"], struct.pack("<II", q, QW), d)
+        if touch:
+            self.flash_state = "written"
         log(f"write {sum(e - s for s, e in prog_segs)} B + {len(cfg_quads) if full else 0} config quad-words "
             f"{time.perf_counter() - t:.1f}s")
         t = time.perf_counter()
@@ -241,6 +256,59 @@ class Target:
         if bad:
             x, want, got = bad[0]
             raise Gen4Error(f"verify failed: {len(bad)} bytes differ, first 0x{x:06X} hex {want:02X} target {got:02X}")
+        self.flash_state = "good"
+
+
+# What is in the flash when program() stopped, by Target.flash_state (2026-12-08, owner decision "案a":
+# stop and say so; no automatic restore). Printed by `flash` whenever programming fails, so that a board
+# left without a runnable image is never reported as a plain "failed". Each line says only what was
+# observed (review P2-1): whether the chip still starts is not claimed, except for a CK FSIGN read back
+# wrong. {what} = the chip's flash (full) or the pages the HEX touches (--fast).
+FLASH_STATE = {
+    "untouched": "flash: not changed by this attempt (nothing was erased or written)",
+    "erasing": "flash: UNKNOWN -- the erase did not finish; {what} may be erased in part or in whole, so the "
+               "previous contents cannot be relied on",
+    "erased": "flash: ERASED and NOT (fully) written -- the previous contents of {what} cannot be relied on, and "
+              "the new image is incomplete; do not trust the firmware to run correctly",
+    "written": "flash: ERASED and rewritten but NOT verified -- the previous contents of {what} cannot be relied "
+               "on; do not trust the new image",
+    "verified": "flash: new image written and verified, but FSIGN did not read back as the factory value -- "
+                "the chip will not boot",
+    "good": "flash: new image written and verified",
+}
+
+
+def flash_state_text(t, backup=None, earlier=False):
+    """The state line for target `t` after a failed program(), plus what to do next.
+    earlier: an earlier --retry attempt of the same command already erased or wrote the flash.
+    backup: a --backup-before file read before the command's first erase (not checked by a restore)."""
+    state = getattr(t, "flash_state", "untouched")
+    what = "the chip's flash" if getattr(t, "flash_full", True) else "the pages the HEX touches"
+    text = FLASH_STATE.get(state, f"flash: state {state!r}").format(what=what)
+    if state == "good":
+        return text
+    if state == "untouched":
+        if not earlier:
+            return text
+        text += (", but an earlier attempt of this command may have erased or written it: the previous contents "
+                 "cannot be relied on")
+    text += ". Flash again (this tool, drag-and-drop or MPLAB X)"
+    if backup:
+        text += (f"; {backup} holds the flash as read before this command's first erase -- flashing it should "
+                 "bring that image back (manual, not checked by this tool)")
+    return text
+
+
+def flash_after_program_text(t, earlier=False):
+    """The state line when an attempt failed AFTER program() returned (USB cleanup, the release): the
+    flash is as program() left it (review P2-2); whether the target runs is not known."""
+    if getattr(t, "flash_changed", False):
+        text = "flash: new image written and verified"
+    else:  # --fast with no program page: nothing needed erasing or writing
+        text = "flash: not changed by this attempt (nothing needed erasing or writing; the HEX verified)"
+        if earlier:
+            text += ", but an earlier attempt of this command may have erased or written it"
+    return text + ". The error came after programming (USB cleanup / target release): whether the target runs is not known"
 
 
 def _merge(ranges):
