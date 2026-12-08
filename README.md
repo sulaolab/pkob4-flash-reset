@@ -330,6 +330,18 @@ programming scripts. No Java and no MPLAB X tool process.
   After a successful `flash`,
   the target is left **held in reset** unless `--reset-after-flash`. `--fast` erases only the pages the HEX touches
   and refuses if the configuration words on the chip differ from the HEX.
+- When `flash` fails (exit 3, or 6), it first prints **what the flash holds now**, as `[flash] flash: ...`, and
+  then the error. It does not restore anything by itself (decided 2026-12-08). The states are:
+  - `not changed`: the failure came before any erase, for example in the `--backup-before` read or a `--fast` refusal.
+  - `UNKNOWN`: the erase did not finish.
+  - `ERASED and NOT (fully) written`: the old image is gone, for example after a program-memory or
+    configuration-word write failure.
+  - `ERASED and rewritten but NOT verified`: the old image is gone and the new one failed verify.
+  - CK only: `written and verified, but FSIGN did not read back as the factory value`.
+
+  For a `--fast` run the line says "the pages the HEX touches" instead of "the chip's flash". After an erase it
+  says to flash again, and, if a `--backup-before` file was written in this run, names that file to go back. A
+  good flash prints no such line.
 - Before anything is erased, **every HEX segment is checked against the chip's memory map** from the installed DFP
   (reset + vector + code sectors, or one configuration sector). A HEX with an address outside it (address 0,
   the OTP/unique-ID zones, a gap between sectors) is refused with exit 3 and nothing is erased or written.

@@ -241,9 +241,18 @@ def flash_main(argv):
                     t.release = True  # nothing was erased or written: let the image that was running run again
                     raise
                 print(f"[flash] target {t.name} (Device Id 0x{t.devid:04X}, Vdd {t.vdd} mV; {how})", flush=True)
-                if a.backup_before:
-                    print(f"[flash] backup {t.backup(a.backup_before)} B -> {a.backup_before}", flush=True)
-                t.program(h, full=not a.fast, log=lambda s: print(f"[flash] {s}", flush=True))
+                backup = None
+                try:
+                    if a.backup_before:
+                        print(f"[flash] backup {t.backup(a.backup_before)} B -> {a.backup_before}", flush=True)
+                        backup = a.backup_before
+                    t.program(h, full=not a.fast, log=lambda s: print(f"[flash] {s}", flush=True))
+                except BaseException:
+                    # Say what the flash holds now before the error is reported: after an erase the old
+                    # image is gone, and a plain "failed" would read as "nothing happened". No automatic
+                    # restore (owner decision 2026-12-08): the user flashes again or flashes the backup.
+                    print(f"[flash] {ops.flash_state_text(t, backup)}", flush=True)
+                    raise
             if t.leave_error:  # programmed and verified, but the target is not running
                 print(f"[flash] programmed and verified, but {t.leave_error}", flush=True)
                 return LEAVE_FAILED
