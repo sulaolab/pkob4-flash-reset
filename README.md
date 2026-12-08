@@ -218,6 +218,9 @@ programming scripts. No Java and no MPLAB X tool process.
       partition (flash 0xC00000, configuration words 0x7FB000 in the DFP map) lies outside what this tool backs
       up, writes and checks, so a full backup is not possible. Dual-boot targets are not supported; use
       drag-and-drop or MPLAB X for them.
+    - after programming, both are checked again in the configuration read-back and must still be 0xFFFFFFFF,
+      also when the HEX does not hold them. Anything else is exit 3, not a warning: the target was left out of
+      Single Boot, so this tool refuses it next time; use drag-and-drop or MPLAB X for it.
     - the field layout is read from the DFP (DCRDef FBOOT / FBOOTBKUP) and checked; a DFP that lays them out
       otherwise is refused.
   - pymcuprog's own device info (`dspic33ak512mps506.py`) is used and never built here; it must agree with the
@@ -235,7 +238,8 @@ programming scripts. No Java and no MPLAB X tool process.
     hold exactly 0x7F3000-0x7F4FFF and 0x800000-0x87FFFF. An incomplete read or a file that does not read back
     stops the run (exit 3) before anything is erased; do not use that file.
   - after the verify, the configuration words are read back: every word the HEX writes must read back as
-    written (else exit 3), and any other word that is not blank is named in a warning (named only).
+    written and FBOOT / FBOOTBKUP must read back erased (else exit 3), and any other word that is not blank is
+    named in a warning (named only).
   - **Configuration-word protection.** The tool writes the configuration words of the HEX as they are and
     never changes them. Some protection settings in them (code protection, write protection, a boot or
     debug lock) can make the chip impossible to program again or to restore from a backup with this tool, or

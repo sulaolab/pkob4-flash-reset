@@ -101,8 +101,10 @@ FLASH_STATE = {
     # dsPIC33AK (no FSIGN; its configuration words are part of the HEX and of the verify)
     "ak_verified": "flash: new image written and verified (its configuration words included), but the "
                    "configuration words could not be read back -- the words outside the HEX are not known",
-    "ak_cfg_bad": "flash: new image written and verified, but a configuration word read back is not what the HEX "
-                  "wrote -- do not trust the image. Flash again",
+    "ak_cfg_bad": "flash: new image written and verified, but the configuration words did not read back right (a "
+                  "word not as the HEX wrote it, or FBOOT / FBOOTBKUP not erased = not Single Boot) -- do not trust "
+                  "the image. Flash again; a target left out of Single Boot is refused by this tool before the "
+                  "erase, so use drag-and-drop or MPLAB X for it",
     "ak_good": "flash: new image written, verified, configuration words read back as the HEX wrote them",
 }
 
@@ -631,6 +633,13 @@ def _flash_ak(a, part, ih, cfg, vers):
                 raise Fail(FAILED, "configuration word(s) read back not as the HEX wrote them: " + ", ".join(
                     f"0x{ad:06X} HEX {v:08X} read " + (f"{back[ad]:08X}" if ad in back else "nothing")
                     for ad, v in sorted(bad.items())))
+            # FBOOT / FBOOTBKUP must read back erased also when the HEX does not hold them: a target left in
+            # a dual-partition mode is not what this tool wrote, so it is not a warning (exit 3).
+            boot = hexprep.ak_boot_problems(back, part)
+            if boot:
+                s.state = "ak_cfg_bad"
+                raise Fail(FAILED, f"after programming, the target is not in Single Boot mode: {'; '.join(boot)}; "
+                                   f"{hexprep.AK_SINGLE_BOOT}")
             other = {ad: v for ad, v in back.items() if ad not in cfg and v != 0xFFFFFFFF}
             s.state = "ak_good"
             log(f"configuration read-back: {show(cfg)} as written; "

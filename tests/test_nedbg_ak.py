@@ -108,7 +108,8 @@ def write_ak_hex(path, words):
 class AkRec(T.Rec):
     """The fake pymcuprog of test_nedbg plus the AK's whole-memory reads. A config_words read returns what
     the write put there (blank elsewhere) with `cfg_extra` {byte address: value} on top; a flash read
-    returns `flash_image` (blank by default). Knobs (n counts the reads of one memory from 1):
+    returns `flash_image` (blank by default). `cfg_after` {byte address: value} goes on top only once the
+    write has run (the chip changed by the programming). Knobs (n counts the reads of one memory from 1):
       shape {(memory, n): how}  the n-th read (n=0: every read) comes back "empty", "short" (half),
                                 "unaligned" (one byte short), "long" (4 bytes more), "two" (two segments),
                                 "none" (no segment) or "address" (memory_info of another address)
@@ -120,6 +121,7 @@ class AkRec(T.Rec):
         super().__init__()
         self.dev_id = 0xA779
         self.cfg_extra = {}
+        self.cfg_after = {}
         self.cfg_read_fails = None
         self.flash_image = None
         self.shape = {}
@@ -145,7 +147,8 @@ class AkRec(T.Rec):
                     for a, b in (rec.written.todict().items() if rec.written is not None else ()):
                         if isinstance(a, int) and CFG <= a < CFG + CFG_SIZE:
                             data[a - CFG] = b
-                    for a, v in rec.cfg_extra.items():
+                    after = rec.cfg_after if rec.written is not None else {}
+                    for a, v in {**rec.cfg_extra, **after}.items():
                         data[a - CFG:a - CFG + 4] = v.to_bytes(4, "little")
                 else:
                     data = bytearray(rec.flash_image if rec.flash_image is not None else [0xFF] * FLASH_SIZE)
@@ -328,6 +331,46 @@ class AkBootMode(AkCase):
                     self.assertNotIn(op, self.rec.names())
                 self.assertNotIn(("read", "flash", 0, 0), self.rec.ops)  # no backup read either
                 self.assertFalse(os.path.exists(out_hex))
+
+    def test_a_target_left_not_in_single_boot_after_programming_is_3(self):
+        # The HEX does not hold FBOOT / FBOOTBKUP, so the as-written check does not see them: the Single Boot
+        # check of the read-back must, and it is exit 3, not a warning.
+        no_boot = {a: v for a, v in APP.items() if a not in (FBOOT, FBOOTBKUP)}
+        cases = [(what, FBOOT, v, text) for what, v, text in NOT_SINGLE]
+        cases.append(("FBOOTBKUP alone", FBOOTBKUP, 0xFFFFFFFA, "BTMODE 10 = Dual Boot"))
+        for what, ad, v, text in cases:
+            with self.subTest(what):
+                self.rec = AkRec()
+                self.rec.cfg_after = {ad: v}
+                write_ak_hex(self.hex, no_boot)
+                rc, out, err = self.flash("--reset-after-flash")
+                self.assertEqual(rc, 3)
+                self.assertIn(f"after programming, the target is not in Single Boot mode: "
+                              f"{'FBOOT' if ad == FBOOT else 'FBOOTBKUP'} 0x{ad:06X} = 0x{v:08X} ({text}", err)
+                self.assertIn("Single Boot is set by erasing FBOOT", err)
+                self.assertIn(cli.FLASH_STATE["ak_cfg_bad"], err)
+                self.assertIn("FBOOT / FBOOTBKUP not erased = not Single Boot", err)
+                self.assertNotIn("warning: configuration word(s) not in the HEX", err)
+                self.assertNotIn("configuration read-back:", out)
+                self.assertEqual(self.cfg_reads(), 2)  # the boot-mode check and the read-back
+                self.assertEqual(self.rec.names()[-3:], ["hold", "release", "disconnect"])
+
+    def test_a_hex_with_erased_fboot_read_back_otherwise_is_3(self):
+        # FBOOT in the HEX (erased) but read back otherwise: the as-written check names it first.
+        self.rec.cfg_after = {FBOOT: 0xFFFFFFFE}
+        rc, _, err = self.flash()
+        self.assertEqual(rc, 3)
+        self.assertIn("0x7F40D0 HEX FFFFFFFF read FFFFFFFE", err)
+        self.assertIn(cli.FLASH_STATE["ak_cfg_bad"], err)
+
+    def test_fboot_erased_before_and_after_programming_flashes(self):
+        write_ak_hex(self.hex, {a: v for a, v in APP.items() if a not in (FBOOT, FBOOTBKUP)})
+        self.rec.cfg_after = {CFG: 0xFFFFFFF0}  # a word that is not a boot word stays a warning
+        rc, out, err = self.flash()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning: configuration word(s) not in the HEX and not blank after the erase: "
+                      "0x7F3000=FFFFFFF0", err)
+        self.assertNotIn("Single Boot mode", err)
 
 
 class AkReads(AkCase):
