@@ -22,6 +22,13 @@ of every operation.
 flash: Device ID check -> (backup) -> bulk erase -> write -> verify -> FSIGN read-back
 (-> reset). The FSIGN factory value is added to a temporary copy of the image when the HEX does not
 carry it (the given HEX is never changed; --backup-before may not name it). See parts.py / hexprep.py.
+dsPIC33AK (no FSIGN): Device ID check -> configuration-word read (the target must be in Single Boot:
+FBOOT / FBOOTBKUP erased) -> (backup of the flash and the configuration words, read back from the file
+and compared) -> bulk erase -> write -> verify (the HEX's configuration words included) ->
+configuration-word read-back (-> reset). Every read of a whole memory must come back as one segment of
+its full size, or nothing more is done (pymcuprog does not check the length the DFP script returns).
+The configuration words are written from the HEX as they are; the read-back compares each one the HEX
+writes and names any other one that is not blank (named only: nothing is done about it).
 
 Session lifecycle: connect -> start session -> work -> (reset pulse on error) -> end session ->
 disconnect. Every cleanup step is attempted even when an earlier one failed, a cleanup failure never
@@ -35,7 +42,8 @@ exit codes (as flash_pkob4)
   1 invalid arguments, a part that is not supported, an untested pymcuprog (flash)
   2 not found: nEDBG serial, HEX file, DFP (.PIC / scripts), pymcuprog (pip install -r requirements-nedbg.txt)
   3 operation failed: Device ID mismatch, HEX refused (range / FSIGN), DFP / device info not as
-    verified, erase / write / verify failure, FSIGN read-back not factory, pymcuprog error
+    verified, erase / write / verify failure, FSIGN read-back not factory (dsPIC33AK: a configuration
+    word read back not as the HEX wrote it, or the read-back failed), pymcuprog error
   5 unexpected exception (or interrupted)
   6 the target may have been left held in reset / in programming mode: the reset release, the end of
     the session or the stop of a partly started session failed, either after the operation succeeded
@@ -90,6 +98,14 @@ FLASH_STATE = {
     "fsign_bad": "flash: new image written and verified, but FSIGN is not the factory value -- the chip "
                  "will not start. Flash again",
     "good": "flash: new image written, verified, FSIGN factory",
+    # dsPIC33AK (no FSIGN; its configuration words are part of the HEX and of the verify)
+    "ak_verified": "flash: new image written and verified (its configuration words included), but the "
+                   "configuration words could not be read back -- the words outside the HEX are not known",
+    "ak_cfg_bad": "flash: new image written and verified, but the configuration words did not read back right (a "
+                  "word not as the HEX wrote it, or FBOOT / FBOOTBKUP not erased = not Single Boot) -- do not trust "
+                  "the image. Flash again; a target left out of Single Boot is refused by this tool before the "
+                  "erase, so use drag-and-drop or MPLAB X for it",
+    "ak_good": "flash: new image written, verified, configuration words read back as the HEX wrote them",
 }
 
 
@@ -178,7 +194,7 @@ class Watchdog:
 def _parser(prog, flash):
     ap = argparse.ArgumentParser(prog=prog, allow_abbrev=False)
     ap.add_argument("--serial", help="nEDBG USB serial (in full)")
-    ap.add_argument("--device", help="part, for example dsPIC33CK256MC005 (required except for --list)")
+    ap.add_argument("--device", help="part: dsPIC33CK256MC005 or dsPIC33AK512MPS506 (required except for --list)")
     ap.add_argument("--list", action="store_true", help="list connected nEDBG serials (no target contact)")
     ap.add_argument("--dry-run", action="store_true", help="check everything that needs no USB, then stop")
     ap.add_argument("--verbose", action="store_true", help="pymcuprog log at INFO")
@@ -486,6 +502,8 @@ def flash_main(argv):
     except ValueError as e:
         raise Fail(FAILED, str(e))
     vers = _check_versions("flash_nedbg", not a.allow_untested_pymcuprog, a.dry_run)
+    if part.family == "ak":
+        return _flash_ak(a, part, ih, fsign, vers)
     how = {"added": "not in the HEX: factory value added", "kept": "factory value in the HEX"}[fsign]
     if a.dry_run:
         print(f"[flash_nedbg] dry run: {part.name} (Device Id 0x{part.device_id:04X}) on nEDBG {a.serial}, "
@@ -542,6 +560,121 @@ def flash_main(argv):
         return _run("flash_nedbg", a, part, body, vers, state="untouched")
     finally:
         os.remove(tmp)
+
+
+def _flash_ak(a, part, ih, cfg, vers):
+    """flash of a dsPIC33AK: cfg = {byte address: value} of the configuration words the HEX writes."""
+    show = lambda words: ", ".join(f"0x{ad:06X}={v:08X}" for ad, v in sorted(words.items())) or "none"
+    if a.dry_run:
+        print(f"[flash_nedbg] dry run: {part.name} (Device Id 0x{part.device_id:04X}) on nEDBG {a.serial}, "
+              f"HEX {a.hex}, configuration words in the HEX (written as they are): {show(cfg)}, "
+              f"DFP {part.dfp} scripts {part.scripts}; "
+              + ", ".join(f"{k} {v or 'NOT INSTALLED'}" for k, v in vers.items())
+              + f"; configuration read (Single Boot check) + {'backup + ' if a.backup_before else ''}erase + write + "
+                f"verify + configuration read-back{' + reset' if a.reset_after_flash else ''}. Nothing sent.")
+        return OK
+    fd, tmp = tempfile.mkstemp(suffix=".hex", prefix="nedbg_")
+    os.close(fd)
+    try:
+        ih.write_hex_file(tmp)
+
+        def body(s, log):
+            t = time.monotonic()
+            try:
+                cfg_seg = _ak_read(s, part, "config_words", "configuration read (before the erase)")
+            except Exception as e:
+                raise Fail(FAILED, f"configuration read before the erase FAILED ({type(e).__name__}: {e})")
+            boot = hexprep.ak_boot_problems(hexprep.ak_words(cfg_seg.data, part.cfg_begin_byte), part)
+            if boot:
+                raise Fail(FAILED, f"the target is not in Single Boot mode: {'; '.join(boot)}. In a dual-partition "
+                                   f"mode its second partition (flash 0xC00000, configuration words 0x7FB000 in "
+                                   f"{part.dfp}) lies outside what this tool backs up, writes and checks: not "
+                                   f"supported (use drag-and-drop or MPLAB X); {hexprep.AK_SINGLE_BOOT}")
+            log(f"configuration read ({time.monotonic() - t:.1f} s): FBOOT / FBOOTBKUP erased (Single Boot)")
+            if a.backup_before:
+                t = time.monotonic()
+                fl_lo, fl_n = hexprep.ak_memory(part, "flash")
+                cfg_lo, cfg_n = hexprep.ak_memory(part, "config_words")
+                try:
+                    fl_seg = _ak_read(s, part, "flash", "backup read", "long")
+                    s.write_hex_file(a.backup_before, [fl_seg, cfg_seg])
+                    n = hexprep.ak_check_backup(a.backup_before, [(fl_lo, fl_seg.data), (cfg_lo, cfg_seg.data)])
+                except Exception as e:
+                    raise Fail(FAILED, f"backup FAILED ({type(e).__name__}: {e}); do not use {a.backup_before}")
+                log(f"backup (flash 0x{fl_lo:X}-0x{fl_lo + fl_n - 1:X} + configuration words 0x{cfg_lo:X}-"
+                    f"0x{cfg_lo + cfg_n - 1:X}, {n} bytes, read back from the file and compared) -> "
+                    f"{a.backup_before} ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            s.state = "erasing"
+            with s.wd.step("bulk erase"):
+                s.b.erase()
+            s.state = "erased"
+            log(f"bulk erase ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            with s.wd.step("write", "long"):
+                s.b.write_hex_to_target(tmp)
+            s.state = "written"
+            log(f"write ({time.monotonic() - t:.1f} s)")
+            t = time.monotonic()
+            with s.wd.step("verify", "long"):
+                same = s.b.verify_hex(tmp)
+            if not same:
+                raise Fail(FAILED, "verify FAILED")
+            s.state = "ak_verified"
+            log(f"verify PASS ({time.monotonic() - t:.1f} s)")
+            try:
+                back = hexprep.ak_words(_ak_read(s, part, "config_words", "configuration read-back").data,
+                                        part.cfg_begin_byte)
+            except Exception as e:
+                raise Fail(FAILED, f"configuration read-back FAILED ({type(e).__name__}: {e})")
+            bad = {ad: v for ad, v in cfg.items() if back.get(ad) != v}
+            if bad:
+                s.state = "ak_cfg_bad"
+                raise Fail(FAILED, "configuration word(s) read back not as the HEX wrote them: " + ", ".join(
+                    f"0x{ad:06X} HEX {v:08X} read " + (f"{back[ad]:08X}" if ad in back else "nothing")
+                    for ad, v in sorted(bad.items())))
+            # FBOOT / FBOOTBKUP must read back erased also when the HEX does not hold them: a target left in
+            # a dual-partition mode is not what this tool wrote, so it is not a warning (exit 3).
+            boot = hexprep.ak_boot_problems(back, part)
+            if boot:
+                s.state = "ak_cfg_bad"
+                raise Fail(FAILED, f"after programming, the target is not in Single Boot mode: {'; '.join(boot)}; "
+                                   f"{hexprep.AK_SINGLE_BOOT}")
+            other = {ad: v for ad, v in back.items() if ad not in cfg and v != 0xFFFFFFFF}
+            s.state = "ak_good"
+            log(f"configuration read-back: {show(cfg)} as written; "
+                + (f"not in the HEX and not blank: {show(other)}" if other else "every other word blank"))
+            if other:
+                print(f"warning: configuration word(s) not in the HEX and not blank after the erase: {show(other)}",
+                      file=sys.stderr)
+            if a.reset_after_flash:
+                _release(s, log)
+            return OK
+
+        return _run("flash_nedbg", a, part, body, vers, state="untouched")
+    finally:
+        os.remove(tmp)
+
+
+def _ak_read(s, part, name, step, kind="short"):
+    """The whole dsPIC33AK memory `name` (pymcuprog read_memory, watched as `step`), as its one segment.
+    pymcuprog returns what the DFP script read without checking its length, so anything but exactly one
+    segment of this memory (name, address, HEX address and size as in hexprep.ak_memory) holding exactly
+    its size in bytes is refused (ValueError)."""
+    with s.wd.step(step, kind):
+        got = s.b.read_memory(name)
+    lo, size = hexprep.ak_memory(part, name)
+    if len(got) != 1:
+        raise ValueError(f"pymcuprog returned {len(got)} segments of {name}, not 1")
+    seg = got[0]
+    info = seg.memory_info if isinstance(seg.memory_info, dict) else {}
+    where = tuple(info.get(k) for k in ("name", "address", "hexfile_address", "size"))
+    if where != (name, lo, lo, size):
+        raise ValueError(f"the {name} segment is name / address / HEX address / size {where}, not "
+                         f"{(name, lo, lo, size)}")
+    if len(seg.data) != size:
+        raise ValueError(f"{len(seg.data)} bytes of {name} read (0x{len(seg.data):X}), not 0x{size:X} from 0x{lo:X}")
+    return seg
 
 
 def _release(s, log):
